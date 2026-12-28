@@ -1,7 +1,7 @@
 {
   "id": "overgrid.discord",
   "name": "Discord Voice & Stream",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "apiVersion": "4.0",
   "kind": "logic",
   "author": "DiscordOverlay",

@@ -232,6 +232,10 @@ bool OAuthPkceClient::fetch_user_profile_and_guilds(const std::string& access_to
                 GuildInfo gi;
                 gi.id = jg.get("id").as_string();
                 gi.name = jg.get("name").as_string();
+                std::string icon = jg.get("icon").as_string();
+                if (!gi.id.empty() && !icon.empty()) {
+                    gi.icon_url = "https://cdn.discordapp.com/icons/" + gi.id + "/" + icon + ".png?size=64";
+                }
                 if (!gi.id.empty()) io_res.guilds.push_back(std::move(gi));
             }
         }

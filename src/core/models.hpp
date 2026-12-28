@@ -113,6 +113,7 @@ struct DiscordSnapshot {
     std::string self_user_id;
     std::string self_username;
     std::string self_avatar_url;
+    std::string self_status = "online"; // online, idle, dnd, invisible
 
     // Active voice channel
     bool in_voice = false;

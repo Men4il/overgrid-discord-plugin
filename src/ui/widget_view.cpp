@@ -84,54 +84,56 @@ void WidgetView::invalidate_all_tiles() {
     }
 }
 
-WidgetView::Layout WidgetView::compute_layout(float w, float h, const DiscordSnapshot& snap) const {
+WidgetView::Layout WidgetView::compute_layout(float w, float h, const DiscordSnapshot& /*snap*/) const {
     Layout l{};
     const float pad = 8.0f;
-    const float row1_h = std::clamp(h * 0.38f, 24.0f, 34.0f);
-    const float row2_y = pad + row1_h + 4.0f;
-    const float row2_h = std::max(26.0f, h - row2_y - pad);
+    const float gap_x = 8.0f;
+    const float inner_w = std::max(40.0f, w - pad * 2.0f);
+    const float inner_h = std::max(24.0f, h - pad * 2.0f);
 
-    // Row 1: [Channel name ...... ] [Avatars] [Ping]
-    float ping_w = 54.0f;
-    float av_w = (!snap.members.empty() && w >= 220.0f) ? 58.0f : 0.0f;
+    // Left Live Status Bento Card
+    const float max_left = std::max(60.0f, (inner_w - gap_x) * 0.50f);
+    const float left_w = std::min(std::clamp(w * 0.41f, 98.0f, 134.0f), max_left);
+    l.left_card = { pad, pad, left_w, inner_h };
 
-    l.header_ping = { w - pad - ping_w, pad, ping_w, row1_h };
-    if (av_w > 0.0f) {
-        l.header_avatars = { l.header_ping.x - 4.0f - av_w, pad, av_w, row1_h };
-    }
-    float ch_right = (av_w > 0.0f ? l.header_avatars.x : l.header_ping.x) - 4.0f;
-    l.header_channel = { pad, pad, std::max(40.0f, ch_right - pad), row1_h };
+    // 3 vertically stacked interactive hit zones inside the Bento Card
+    const float top_h = std::clamp(inner_h * 0.275f, 16.0f, 26.0f);
+    const float bot_h = std::clamp(inner_h * 0.30f, 16.0f, 28.0f);
+    const float mid_h = std::max(14.0f, inner_h - top_h - bot_h);
 
-    // Row 2: 6 compact buttons (+ 7th Disconnect button when in voice)
-    l.show_disconnect = snap.in_voice;
-    int btn_count = l.show_disconnect ? 7 : 6;
-    float gap = 5.0f;
-    float avail_w = std::max(60.0f, w - pad * 2.0f - gap * (btn_count - 1));
-    float bw = avail_w / static_cast<float>(btn_count);
+    l.header_ping    = { pad, pad, left_w, top_h };
+    l.header_channel = { pad, pad + top_h, left_w, mid_h };
+    l.header_avatars = { pad, pad + top_h + mid_h, left_w, std::max(12.0f, inner_h - top_h - mid_h) };
 
-    float bx = pad;
-    l.btn_mic      = { bx, row2_y, bw, row2_h }; bx += bw + gap;
-    l.btn_deaf     = { bx, row2_y, bw, row2_h }; bx += bw + gap;
-    l.btn_stream   = { bx, row2_y, bw, row2_h }; bx += bw + gap;
-    l.btn_volume   = { bx, row2_y, bw, row2_h }; bx += bw + gap;
-    l.btn_members  = { bx, row2_y, bw, row2_h }; bx += bw + gap;
-    l.btn_channels = { bx, row2_y, bw, row2_h }; bx += bw + gap;
-    if (l.show_disconnect) {
-        l.btn_disconnect = { bx, row2_y, bw, row2_h };
-    }
+    // Right 2x3 Tactile Control Grid
+    const float grid_x = pad + left_w + gap_x;
+    const float grid_w = std::max(36.0f, w - pad - grid_x);
+    const float gap = 5.0f;
+    const float bw = std::max(10.0f, (grid_w - gap * 2.0f) / 3.0f);
+    const float bh = std::max(10.0f, (inner_h - gap) * 0.5f);
+
+    const float r1_y = pad;
+    const float r2_y = pad + bh + gap;
+
+    l.btn_mic        = { grid_x,                  r1_y, bw, bh };
+    l.btn_deaf       = { grid_x + (bw + gap) * 1, r1_y, bw, bh };
+    l.btn_disconnect = { grid_x + (bw + gap) * 2, r1_y, bw, bh };
+
+    l.btn_stream     = { grid_x,                  r2_y, bw, bh };
+    l.btn_volume     = { grid_x + (bw + gap) * 1, r2_y, bw, bh };
+    l.btn_channels   = { grid_x + (bw + gap) * 2, r2_y, bw, bh };
     return l;
 }
 
 WidgetView::HitZone WidgetView::hit_test(const Layout& l, float x, float y) const {
     if (l.btn_mic.contains(x, y))        return HitZone::BtnMic;
     if (l.btn_deaf.contains(x, y))       return HitZone::BtnDeaf;
+    if (l.btn_disconnect.contains(x, y)) return HitZone::BtnDisconnect;
     if (l.btn_stream.contains(x, y))     return HitZone::BtnStream;
     if (l.btn_volume.contains(x, y))     return HitZone::BtnVolume;
-    if (l.btn_members.contains(x, y))    return HitZone::BtnMembers;
     if (l.btn_channels.contains(x, y))   return HitZone::BtnChannels;
-    if (l.show_disconnect && l.btn_disconnect.contains(x, y)) return HitZone::BtnDisconnect;
     if (l.header_ping.contains(x, y))    return HitZone::PingPill;
-    if (l.header_avatars.w > 0 && l.header_avatars.contains(x, y)) return HitZone::AvatarStack;
+    if (l.header_avatars.contains(x, y)) return HitZone::AvatarStack;
     if (l.header_channel.contains(x, y)) return HitZone::ChannelHeader;
     return HitZone::None;
 }
@@ -179,7 +181,9 @@ void WidgetView::on_render(const char* tile_id, float w, float h, const Overgrid
     }
 
     if (d->draw_api_version >= 4 && d->set_cursor) {
-        d->set_cursor(ctx, hovered != HitZone::None ? OVERGRID_CURSOR_HAND : OVERGRID_CURSOR_ARROW);
+        bool interactive_hover = (hovered != HitZone::None) &&
+                                 !(hovered == HitZone::BtnDisconnect && !snap->in_voice);
+        d->set_cursor(ctx, interactive_hover ? OVERGRID_CURSOR_HAND : OVERGRID_CURSOR_ARROW);
     }
 
     auto draw_text_ellipsis = [&](const char* txt, float x, float y, float tw, float th,
@@ -192,185 +196,315 @@ void WidgetView::on_render(const char* tile_id, float w, float h, const Overgrid
         }
     };
 
-    // --- Row 1 Left: Status Dot + Channel Name / Status ---
-    {
-        bool ch_hov = (hovered == HitZone::ChannelHeader);
-        bool ch_prs = ch_hov && (pressed == HitZone::ChannelHeader);
-        if (ch_hov) {
-            d->fill_rounded_rect(ctx, l.header_channel.x, l.header_channel.y, l.header_channel.w, l.header_channel.h,
-                                 7.0f, ch_prs ? p.bg_pressed : p.bg_hover);
-        }
-        uint32_t dot_col = p.text_muted;
-        if (snap->in_voice) dot_col = p.green;
-        else if (snap->rpc_connected || snap->bridge_connected) dot_col = p.accent;
-        else if (snap->phase == ConnectionPhase::Authorizing || snap->phase == ConnectionPhase::NeedsRpcSetup) dot_col = p.amber;
-        else if (snap->phase == ConnectionPhase::Error) dot_col = p.red;
-
-        float dot_cx = l.header_channel.x + 8.0f;
-        float dot_cy = l.header_channel.y + l.header_channel.h * 0.5f;
-        if (d->fill_circle) {
-            d->fill_circle(ctx, dot_cx, dot_cy, 3.8f, dot_col);
-        }
-
-        const char* title = snap->in_voice
-            ? (snap->channel_name.empty() ? "Голосовой канал" : snap->channel_name.c_str())
-            : snap->status_text.c_str();
-        draw_text_ellipsis(title, l.header_channel.x + 17.0f, l.header_channel.y,
-                           std::max(10.0f, l.header_channel.w - 20.0f), l.header_channel.h,
-                           11.5f, true, false, 0, 1, snap->in_voice ? p.text_primary : p.text_secondary);
-    }
-
-    // --- Row 1 Middle-Right: Mini Speaking Avatar Stack ---
-    if (l.header_avatars.w > 0.0f && !snap->members.empty()) {
-        bool av_hov = (hovered == HitZone::AvatarStack);
-        if (av_hov) {
-            d->fill_rounded_rect(ctx, l.header_avatars.x, l.header_avatars.y, l.header_avatars.w, l.header_avatars.h,
-                                 7.0f, (pressed == HitZone::AvatarStack) ? p.bg_pressed : p.bg_hover);
-        }
-        // Pick top 3 members (speaking first) with zero heap allocation
-        const VoiceMember* top3[3]{};
-        int show_n = 0;
+    bool any_speaking = false;
+    if (snap->in_voice) {
         for (const auto& m : snap->members) {
             if (m.speaking) {
-                top3[show_n++] = &m;
-                if (show_n == 3) break;
+                any_speaking = true;
+                break;
             }
-        }
-        if (show_n < 3) {
-            for (const auto& m : snap->members) {
-                if (!m.speaking) {
-                    top3[show_n++] = &m;
-                    if (show_n == 3) break;
-                }
-            }
-        }
-
-        float r = 8.5f;
-        float cy = l.header_avatars.y + l.header_avatars.h * 0.5f;
-        float start_x = l.header_avatars.x + 11.0f;
-        float step = 14.0f;
-        for (int i = 0; i < show_n; ++i) {
-            const VoiceMember* m = top3[i];
-            float cx = start_x + i * step;
-            auto av = hub_.avatars().get_or_fetch(m->avatar_url);
-            if (av && d->draw_bgra_image) {
-                d->draw_bgra_image(ctx, av->cache_key, av->bgra.data(), av->width, av->height,
-                                   cx - r, cy - r, r * 2.0f, r * 2.0f, r, 1.0f);
-            } else if (d->fill_circle) {
-                d->fill_circle(ctx, cx, cy, r, p.accent);
-                std::string init = utf8_first_char(m->display_name);
-                draw_text_ellipsis(init.c_str(), cx - r, cy - r, r * 2.0f, r * 2.0f, 8.5f, true, false, 1, 1, 0xFFFFFFFF);
-            }
-            if (d->stroke_circle) {
-                d->stroke_circle(ctx, cx, cy, r + 0.8f, m->speaking ? 1.8f : 1.0f,
-                                 m->speaking ? p.green : p.bg_surface);
-            }
-        }
-        if (snap->members.size() > 3) {
-            char more_buf[16];
-            std::snprintf(more_buf, sizeof(more_buf), "+%zu", snap->members.size() - 3);
-            draw_text_ellipsis(more_buf, start_x + show_n * step - 4.0f, l.header_avatars.y, 20.0f, l.header_avatars.h,
-                               9.0f, true, true, 0, 1, p.text_secondary);
         }
     }
 
-    // --- Row 1 Far Right: Ping Pill ---
+    // === 1. Left Live Status Bento Card ===
     {
-        bool ping_active = (bubble_.is_open() && bubble_.active_kind() == BubbleKind::Ping);
-        bool ping_hov = (hovered == HitZone::PingPill);
-        bool ping_prs = ping_hov && (pressed == HitZone::PingPill);
-        int p_ms = snap->ping.last_ping > 0 ? snap->ping.last_ping : snap->ping.average_ping;
-        uint32_t p_col = ping_color(p, p_ms);
+        const bool card_hov = (hovered == HitZone::PingPill ||
+                               hovered == HitZone::ChannelHeader ||
+                               hovered == HitZone::AvatarStack);
+        d->fill_rounded_rect(ctx, l.left_card.x, l.left_card.y, l.left_card.w, l.left_card.h, 9.0f, p.bg_surface);
+        d->stroke_rounded_rect(ctx, l.left_card.x + 0.5f, l.left_card.y + 0.5f,
+                               l.left_card.w - 1.0f, l.left_card.h - 1.0f, 9.0f, 1.0f,
+                               card_hov ? p.border_strong : p.border);
 
-        uint32_t pill_bg = ping_active ? p.accent_soft
-                         : (ping_prs ? p.bg_pressed : (ping_hov ? p.bg_hover : with_alpha(p.bg_elevated, 0xCC)));
-        d->fill_rounded_rect(ctx, l.header_ping.x, l.header_ping.y + 2.0f, l.header_ping.w, l.header_ping.h - 4.0f, 7.0f, pill_bg);
-        icons::draw_ping_bars(d, l.header_ping.x + 6.0f, l.header_ping.y + (l.header_ping.h - 10.0f) * 0.5f,
-                              10.0f, p_ms, p_col, with_alpha(p.text_muted, 0x60));
-        char pbuf[20];
-        if (p_ms > 0) std::snprintf(pbuf, sizeof(pbuf), "%dms", p_ms);
-        else std::snprintf(pbuf, sizeof(pbuf), "--");
-        draw_text_ellipsis(pbuf, l.header_ping.x + 19.0f, l.header_ping.y, l.header_ping.w - 22.0f, l.header_ping.h,
-                           9.5f, true, true, 1, 1, p_ms > 0 ? p_col : p.text_muted);
+        auto draw_zone_hl = [&](const RectF& r, HitZone z, bool active, float pad_top, float pad_bot) {
+            bool is_hov = (hovered == z);
+            bool is_prs = is_hov && (pressed == z);
+            if (!is_hov && !active) return;
+            uint32_t bg = active
+                ? (is_prs ? with_alpha(p.accent, 0x48) : (is_hov ? with_alpha(p.accent, 0x3C) : p.accent_soft))
+                : (is_prs ? p.bg_pressed : p.bg_hover);
+            d->fill_rounded_rect(ctx, r.x + 3.0f, r.y + pad_top,
+                                 std::max(4.0f, r.w - 6.0f), std::max(4.0f, r.h - pad_top - pad_bot),
+                                 6.0f, bg);
+        };
+
+        // --- Zone 1A (Top): Ping Bars + Mono Readout + Live 3-bar Equalizer ---
+        {
+            const bool ping_open = (bubble_.is_open() && bubble_.active_kind() == BubbleKind::Ping);
+            draw_zone_hl(l.header_ping, HitZone::PingPill, ping_open, 3.0f, 1.0f);
+
+            const int p_ms = snap->ping.last_ping > 0 ? snap->ping.last_ping : snap->ping.average_ping;
+            const uint32_t p_col = ping_color(p, p_ms);
+
+            const float bars_h = 9.0f;
+            const float bars_x = l.header_ping.x + 8.0f;
+            const float bars_y = l.header_ping.y + (l.header_ping.h - bars_h) * 0.5f + 0.5f;
+            icons::draw_ping_bars(d, bars_x, bars_y, bars_h, p_ms, p_col, with_alpha(p.text_muted, 0x60));
+
+            float right_limit = l.header_ping.x + l.header_ping.w - 8.0f;
+            if (snap->in_voice) {
+                const float eq_w = 9.6f; // 3 bars * 2.0 + 2 gaps * 1.8
+                const float eq_h = 10.0f;
+                const float eq_x = l.header_ping.x + l.header_ping.w - 8.0f - eq_w;
+                const float eq_y = l.header_ping.y + (l.header_ping.h - eq_h) * 0.5f + 0.5f;
+                icons::draw_eq_bars(d, eq_x, eq_y, eq_h, 3, d->now_sec, any_speaking, p.green);
+                if (any_speaking && d->request_anim_frame) {
+                    d->request_anim_frame(ctx);
+                }
+                right_limit = eq_x - 4.0f;
+            }
+
+            char pbuf[20];
+            if (p_ms > 0) std::snprintf(pbuf, sizeof(pbuf), "%dms", p_ms);
+            else std::snprintf(pbuf, sizeof(pbuf), "--");
+            const float text_x = bars_x + 15.0f;
+            const float text_w = std::max(14.0f, right_limit - text_x);
+            draw_text_ellipsis(pbuf, text_x, l.header_ping.y + 1.0f, text_w, l.header_ping.h - 1.0f,
+                               9.5f, true, true, 0, 1, p_ms > 0 ? p_col : p.text_muted);
+        }
+
+        // --- Zone 1B (Middle): Channel Name + Subtitle ---
+        {
+            const bool ch_open = (bubble_.is_open() &&
+                                  (bubble_.active_kind() == BubbleKind::Channels ||
+                                   bubble_.active_kind() == BubbleKind::Auth));
+            draw_zone_hl(l.header_channel, HitZone::ChannelHeader, ch_open, 1.0f, 1.0f);
+
+            const char* title = snap->in_voice
+                ? (snap->channel_name.empty() ? "Голосовой канал" : snap->channel_name.c_str())
+                : (snap->status_text.empty() ? "Discord" : snap->status_text.c_str());
+            const float tx = l.header_channel.x + 8.0f;
+            const float tw = std::max(10.0f, l.header_channel.w - 16.0f);
+
+            if (l.header_channel.h >= 27.0f) {
+                const float title_h = std::min(16.0f, l.header_channel.h * 0.52f);
+                const float sub_h = std::max(11.0f, l.header_channel.h - title_h - 3.0f);
+                draw_text_ellipsis(title, tx, l.header_channel.y + 1.5f, tw, title_h,
+                                   11.5f, true, false, 0, 1,
+                                   snap->in_voice ? p.text_primary : p.text_secondary);
+
+                char sub_buf[40];
+                if (snap->in_voice) {
+                    if (!snap->members.empty()) {
+                        std::snprintf(sub_buf, sizeof(sub_buf), "%zu уч.", snap->members.size());
+                    } else {
+                        std::snprintf(sub_buf, sizeof(sub_buf), "В голосе");
+                    }
+                } else {
+                    std::snprintf(sub_buf, sizeof(sub_buf), "Нет голоса");
+                }
+                draw_text_ellipsis(sub_buf, tx, l.header_channel.y + 1.5f + title_h, tw, sub_h,
+                                   9.5f, false, false, 0, 1, p.text_secondary);
+            } else {
+                draw_text_ellipsis(title, tx, l.header_channel.y, tw, l.header_channel.h,
+                                   11.5f, true, false, 0, 1,
+                                   snap->in_voice ? p.text_primary : p.text_secondary);
+            }
+        }
+
+        // --- Zone 1C (Bottom): Overlapping Avatar Stack + "+N" ---
+        {
+            const bool mem_open = (bubble_.is_open() && bubble_.active_kind() == BubbleKind::Members);
+            const bool av_hov = (hovered == HitZone::AvatarStack);
+            draw_zone_hl(l.header_avatars, HitZone::AvatarStack, mem_open, 1.0f, 3.0f);
+
+            const float cy = l.header_avatars.y + l.header_avatars.h * 0.5f - 0.5f;
+            if (snap->in_voice && !snap->members.empty()) {
+                // Pick top 3 members (speaking prioritized) with zero heap allocation
+                const VoiceMember* top3[3]{};
+                int show_n = 0;
+                for (const auto& m : snap->members) {
+                    if (m.speaking) {
+                        top3[show_n++] = &m;
+                        if (show_n == 3) break;
+                    }
+                }
+                if (show_n < 3) {
+                    for (const auto& m : snap->members) {
+                        if (!m.speaking) {
+                            top3[show_n++] = &m;
+                            if (show_n == 3) break;
+                        }
+                    }
+                }
+
+                const float r = std::clamp((l.header_avatars.h - 6.0f) * 0.5f, 5.5f, 7.5f);
+                const float step = 12.0f;
+                const float start_x = l.header_avatars.x + 8.0f + r;
+                for (int i = 0; i < show_n; ++i) {
+                    const VoiceMember* m = top3[i];
+                    const float cx = start_x + static_cast<float>(i) * step;
+                    auto av = hub_.avatars().get_or_fetch(m->avatar_url);
+                    if (av && d->draw_bgra_image) {
+                        d->draw_bgra_image(ctx, av->cache_key, av->bgra.data(), av->width, av->height,
+                                           cx - r, cy - r, r * 2.0f, r * 2.0f, r, 1.0f);
+                    } else if (d->fill_circle) {
+                        d->fill_circle(ctx, cx, cy, r, p.accent);
+                        std::string init = utf8_first_char(m->display_name);
+                        draw_text_ellipsis(init.c_str(), cx - r, cy - r, r * 2.0f, r * 2.0f,
+                                           7.5f, true, false, 1, 1, 0xFFFFFFFF);
+                    }
+                    if (d->stroke_circle) {
+                        d->stroke_circle(ctx, cx, cy, r + 0.6f, m->speaking ? 1.6f : 1.0f,
+                                         m->speaking ? p.green : p.bg_surface);
+                    }
+                }
+
+                if (snap->members.size() > 3) {
+                    char more_buf[16];
+                    std::snprintf(more_buf, sizeof(more_buf), "+%zu", snap->members.size() - 3);
+                    const float mx = start_x + static_cast<float>(show_n - 1) * step + r + 5.0f;
+                    const float mw = std::max(14.0f, (l.header_avatars.x + l.header_avatars.w - 6.0f) - mx);
+                    draw_text_ellipsis(more_buf, mx, l.header_avatars.y, mw, l.header_avatars.h - 1.0f,
+                                       9.0f, true, true, 0, 1, p.text_secondary);
+                }
+            } else {
+                const uint32_t hint_col = (av_hov || mem_open) ? p.text_secondary : p.text_muted;
+                icons::draw_discord_mark(d, l.header_avatars.x + 14.0f, cy, 11.0f, hint_col, p.bg_surface);
+                const float hx_txt = l.header_avatars.x + 23.0f;
+                const float hw_txt = std::max(12.0f, (l.header_avatars.x + l.header_avatars.w - 8.0f) - hx_txt);
+                draw_text_ellipsis("Участники", hx_txt, l.header_avatars.y, hw_txt, l.header_avatars.h - 1.0f,
+                                   9.5f, false, false, 0, 1, hint_col);
+            }
+        }
     }
 
-    // --- Row 2: Compact Icon Action Buttons ---
-    auto draw_btn_bg = [&](const RectF& r, HitZone zone, uint32_t active_bg, bool is_active) {
-        bool is_hov = (hovered == zone);
-        bool is_prs = is_hov && (pressed == zone);
-        uint32_t bg = is_active ? active_bg : (is_prs ? p.bg_pressed : (is_hov ? p.bg_hover : p.bg_elevated));
+    // === 2. Right 2x3 Tactile Control Grid ===
+    auto draw_grid_btn = [&](const RectF& r, HitZone zone,
+                             uint32_t bg_idle, uint32_t bg_hov, uint32_t bg_prs,
+                             uint32_t brd_idle, uint32_t brd_hov) {
+        const bool is_hov = (hovered == zone);
+        const bool is_prs = is_hov && (pressed == zone);
+        const uint32_t bg = is_prs ? bg_prs : (is_hov ? bg_hov : bg_idle);
+        const uint32_t brd = is_hov ? brd_hov : brd_idle;
         d->fill_rounded_rect(ctx, r.x, r.y, r.w, r.h, 8.0f, bg);
-        if (is_active || is_hov) {
-            d->stroke_rounded_rect(ctx, r.x + 0.5f, r.y + 0.5f, r.w - 1.0f, r.h - 1.0f, 8.0f, 1.0f,
-                                   is_active ? with_alpha(active_bg, is_hov ? 0xDD : 0xAA) : p.border_strong);
-        }
+        d->stroke_rounded_rect(ctx, r.x + 0.5f, r.y + 0.5f, r.w - 1.0f, r.h - 1.0f, 8.0f, 1.0f, brd);
     };
 
-    float icon_s = std::clamp(std::min(l.btn_mic.w, l.btn_mic.h) * 0.48f, 12.0f, 17.0f);
+    const float icon_s = std::clamp(std::min(l.btn_mic.w, l.btn_mic.h) * 0.45f, 11.0f, 16.5f);
 
-    // 1. Mic
+    // [0,0] Mic
     {
-        bool muted = snap->self_mute || snap->self_deaf;
-        draw_btn_bg(l.btn_mic, HitZone::BtnMic, p.red_soft, muted);
+        const bool muted = snap->self_mute || snap->self_deaf;
+        if (muted) {
+            draw_grid_btn(l.btn_mic, HitZone::BtnMic,
+                          p.red_soft, with_alpha(p.red, 0x3D), with_alpha(p.red, 0x52),
+                          p.red_border, p.red);
+        } else {
+            draw_grid_btn(l.btn_mic, HitZone::BtnMic,
+                          p.bg_elevated, p.bg_hover, p.bg_pressed,
+                          p.border, p.border_strong);
+        }
         icons::draw_mic(d, l.btn_mic.x + l.btn_mic.w * 0.5f, l.btn_mic.y + l.btn_mic.h * 0.5f,
                         icon_s, muted ? p.red : p.text_primary, muted, p.red);
     }
-    // 2. Deafen
+
+    // [1,0] Deafen
     {
-        bool deaf = snap->self_deaf;
-        draw_btn_bg(l.btn_deaf, HitZone::BtnDeaf, p.red_soft, deaf);
+        const bool deaf = snap->self_deaf;
+        if (deaf) {
+            draw_grid_btn(l.btn_deaf, HitZone::BtnDeaf,
+                          p.red_soft, with_alpha(p.red, 0x3D), with_alpha(p.red, 0x52),
+                          p.red_border, p.red);
+        } else {
+            draw_grid_btn(l.btn_deaf, HitZone::BtnDeaf,
+                          p.bg_elevated, p.bg_hover, p.bg_pressed,
+                          p.border, p.border_strong);
+        }
         icons::draw_headphones(d, l.btn_deaf.x + l.btn_deaf.w * 0.5f, l.btn_deaf.y + l.btn_deaf.h * 0.5f,
                                icon_s, deaf ? p.red : p.text_primary, deaf, p.red);
     }
-    // 3. Screen Share
+
+    // [2,0] Disconnect
     {
-        bool live = snap->streaming;
-        bool open = (bubble_.is_open() && bubble_.active_kind() == BubbleKind::ScreenShare);
-        draw_btn_bg(l.btn_stream, HitZone::BtnStream, live ? p.green_soft : p.accent_soft, live || open);
-        icons::draw_screen_share(d, l.btn_stream.x + l.btn_stream.w * 0.5f, l.btn_stream.y + l.btn_stream.h * 0.5f,
-                                 icon_s, live ? p.green : (open ? p.accent : p.text_primary), live, p.red);
+        const bool hov = (hovered == HitZone::BtnDisconnect);
+        const bool prs = hov && (pressed == HitZone::BtnDisconnect);
+        if (snap->in_voice) {
+            draw_grid_btn(l.btn_disconnect, HitZone::BtnDisconnect,
+                          p.red_soft, p.red_dark, p.red,
+                          p.red_border, p.red);
+            icons::draw_disconnect(d, l.btn_disconnect.x + l.btn_disconnect.w * 0.5f,
+                                   l.btn_disconnect.y + l.btn_disconnect.h * 0.5f,
+                                   icon_s, (hov || prs) ? 0xFFFFFFFF : p.red);
+        } else {
+            draw_grid_btn(l.btn_disconnect, HitZone::BtnDisconnect,
+                          p.bg_elevated, p.bg_elevated, p.bg_elevated,
+                          p.border, p.border);
+            icons::draw_disconnect(d, l.btn_disconnect.x + l.btn_disconnect.w * 0.5f,
+                                   l.btn_disconnect.y + l.btn_disconnect.h * 0.5f,
+                                   icon_s, p.text_muted);
+        }
     }
-    // 4. Volume
+
+    // [0,1] Stream
     {
-        bool open = (bubble_.is_open() && bubble_.active_kind() == BubbleKind::Volume);
-        bool vol_muted = snap->wasapi_muted || (snap->wasapi_available && snap->wasapi_volume <= 0.01f);
-        draw_btn_bg(l.btn_volume, HitZone::BtnVolume, vol_muted ? p.red_soft : p.accent_soft, vol_muted || open);
+        const bool live = snap->streaming;
+        const bool open = (bubble_.is_open() && bubble_.active_kind() == BubbleKind::ScreenShare);
+        const bool hov = (hovered == HitZone::BtnStream);
+        uint32_t icon_col = hov ? p.text_primary : p.text_secondary;
+        if (live) {
+            draw_grid_btn(l.btn_stream, HitZone::BtnStream,
+                          p.green_soft, with_alpha(p.green, 0x38), with_alpha(p.green, 0x4C),
+                          p.green_border, p.green);
+            icon_col = p.green;
+        } else if (open) {
+            draw_grid_btn(l.btn_stream, HitZone::BtnStream,
+                          p.accent_soft, with_alpha(p.accent, 0x42), with_alpha(p.accent, 0x58),
+                          p.accent_border, p.accent_hover);
+            icon_col = p.accent_text;
+        } else {
+            draw_grid_btn(l.btn_stream, HitZone::BtnStream,
+                          p.bg_elevated, p.bg_hover, p.bg_pressed,
+                          p.border, p.border_strong);
+        }
+        icons::draw_screen_share(d, l.btn_stream.x + l.btn_stream.w * 0.5f, l.btn_stream.y + l.btn_stream.h * 0.5f,
+                                 icon_s, icon_col, live, p.red);
+    }
+
+    // [1,1] Volume
+    {
+        const bool open = (bubble_.is_open() && bubble_.active_kind() == BubbleKind::Volume);
+        const bool vol_muted = snap->wasapi_muted || (snap->wasapi_available && snap->wasapi_volume <= 0.01f);
+        const bool hov = (hovered == HitZone::BtnVolume);
+        uint32_t icon_col = hov ? p.text_primary : p.text_secondary;
+        if (vol_muted) {
+            draw_grid_btn(l.btn_volume, HitZone::BtnVolume,
+                          p.red_soft, with_alpha(p.red, 0x3D), with_alpha(p.red, 0x52),
+                          p.red_border, p.red);
+            icon_col = p.red;
+        } else if (open) {
+            draw_grid_btn(l.btn_volume, HitZone::BtnVolume,
+                          p.accent_soft, with_alpha(p.accent, 0x42), with_alpha(p.accent, 0x58),
+                          p.accent_border, p.accent_hover);
+            icon_col = p.accent_text;
+        } else {
+            draw_grid_btn(l.btn_volume, HitZone::BtnVolume,
+                          p.bg_elevated, p.bg_hover, p.bg_pressed,
+                          p.border, p.border_strong);
+        }
         icons::draw_volume(d, l.btn_volume.x + l.btn_volume.w * 0.5f, l.btn_volume.y + l.btn_volume.h * 0.5f,
-                           icon_s, vol_muted ? p.red : (open ? p.accent : p.text_primary),
+                           icon_s, icon_col,
                            snap->wasapi_available ? snap->wasapi_volume : (snap->output_volume / 100.0f),
                            vol_muted, p.red);
     }
-    // 5. Members
+
+    // [2,1] Channels
     {
-        bool open = (bubble_.is_open() && bubble_.active_kind() == BubbleKind::Members);
-        draw_btn_bg(l.btn_members, HitZone::BtnMembers, p.accent_soft, open);
-        float cx = l.btn_members.x + l.btn_members.w * 0.5f;
-        float cy = l.btn_members.y + l.btn_members.h * 0.5f;
-        if (!snap->members.empty() && l.btn_members.w >= 34.0f) {
-            icons::draw_users(d, cx - 6.0f, cy, icon_s * 0.90f, open ? p.accent : p.text_primary);
-            char cnt_buf[16];
-            std::snprintf(cnt_buf, sizeof(cnt_buf), "%zu", snap->members.size());
-            draw_text_ellipsis(cnt_buf, cx + 3.0f, l.btn_members.y,
-                               l.btn_members.w * 0.45f, l.btn_members.h, 10.5f, true, true, 0, 1,
-                               open ? p.accent : p.text_secondary);
+        const bool open = (bubble_.is_open() && bubble_.active_kind() == BubbleKind::Channels);
+        const bool hov = (hovered == HitZone::BtnChannels);
+        uint32_t icon_col = hov ? p.text_primary : p.text_secondary;
+        if (open) {
+            draw_grid_btn(l.btn_channels, HitZone::BtnChannels,
+                          p.accent_soft, with_alpha(p.accent, 0x42), with_alpha(p.accent, 0x58),
+                          p.accent_border, p.accent_hover);
+            icon_col = p.accent_text;
         } else {
-            icons::draw_users(d, cx, cy, icon_s, open ? p.accent : p.text_primary);
+            draw_grid_btn(l.btn_channels, HitZone::BtnChannels,
+                          p.bg_elevated, p.bg_hover, p.bg_pressed,
+                          p.border, p.border_strong);
         }
-    }
-    // 6. Channels
-    {
-        bool open = (bubble_.is_open() && bubble_.active_kind() == BubbleKind::Channels);
-        draw_btn_bg(l.btn_channels, HitZone::BtnChannels, p.accent_soft, open);
         icons::draw_channels(d, l.btn_channels.x + l.btn_channels.w * 0.5f, l.btn_channels.y + l.btn_channels.h * 0.5f,
-                             icon_s, open ? p.accent : p.text_primary);
-    }
-    // 7. Disconnect (only shown when connected to voice)
-    if (l.show_disconnect) {
-        bool hov = (hovered == HitZone::BtnDisconnect);
-        draw_btn_bg(l.btn_disconnect, HitZone::BtnDisconnect, hov ? p.red : p.red_soft, true);
-        icons::draw_disconnect(d, l.btn_disconnect.x + l.btn_disconnect.w * 0.5f,
-                               l.btn_disconnect.y + l.btn_disconnect.h * 0.5f,
-                               icon_s, hov ? 0xFFFFFFFF : p.red);
+                             icon_s, icon_col);
     }
 }
 
@@ -422,7 +556,6 @@ void WidgetView::handle_left_click(const char* tile_id, float x, float y, float 
         case HitZone::BtnVolume:
             bubble_.toggle(BubbleKind::Volume, anchor, last_palette_);
             break;
-        case HitZone::BtnMembers:
         case HitZone::AvatarStack:
             bubble_.toggle(BubbleKind::Members, anchor, last_palette_);
             break;
@@ -446,8 +579,10 @@ void WidgetView::handle_left_click(const char* tile_id, float x, float y, float 
             bubble_.toggle(BubbleKind::Ping, anchor, last_palette_);
             break;
         case HitZone::BtnDisconnect:
-            bubble_.hide(false);
-            hub_.disconnect_voice();
+            if (snap->in_voice) {
+                bubble_.hide(false);
+                hub_.disconnect_voice();
+            }
             break;
         default:
             break;
@@ -579,7 +714,7 @@ int WidgetView::on_pointer(const char* tile_id, const OvergridPointerEvent* ev) 
         return 0;
     }
 
-    if (ev->kind == OVERGRID_POINTER_DOWN) {
+    if (ev->kind == OVERGRID_POINTER_DOWN || ev->kind == OVERGRID_POINTER_DOUBLE_CLICK) {
         if (ev->button == OVERGRID_BTN_LEFT) {
             auto snap = hub_.snapshot();
             Layout l = compute_layout(ev->width, ev->height, *snap);

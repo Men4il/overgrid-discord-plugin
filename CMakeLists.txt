@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(OvergridDiscordPlugin VERSION 1.1.0 LANGUAGES CXX)
+project(OvergridDiscordPlugin VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,7 +32,7 @@ target_compile_definitions(discord_plugin PRIVATE
     UNICODE
     _UNICODE
     _WIN32_WINNT=0x0A00
-    OVERGRID_DISCORD_VERSION="1.1.0"
+    OVERGRID_DISCORD_VERSION="1.2.0"
 )
 
 if(MSVC)

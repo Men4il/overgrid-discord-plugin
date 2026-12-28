@@ -369,20 +369,25 @@ void WasapiController::worker_loop() {
                 peak_.store(max_peak, std::memory_order_relaxed);
             }
         } else {
+            {
+                std::lock_guard lk(state_mu_);
+                next.volume = state_.volume;
+                next.muted = state_.muted;
+            }
             peak_.store(0.0f, std::memory_order_relaxed);
         }
 
         // Note: peak meter is read lock-free via peak() by Volume bubble only,
         // so peak changes must NOT trigger full DiscordHub snapshot rebuilds or widget tile redraws!
-        bool changed = false;
+        bool changed = (apply_vol || apply_mute);
         {
             std::lock_guard lk(state_mu_);
             if (state_.available != next.available ||
                 std::fabs(state_.volume - next.volume) > 0.004f ||
                 state_.muted != next.muted) {
-                state_ = next;
                 changed = true;
             }
+            state_ = next;
         }
         if (changed && on_change_) {
             on_change_(next);

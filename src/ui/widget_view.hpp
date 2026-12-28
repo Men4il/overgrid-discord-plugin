@@ -36,11 +36,10 @@ private:
         PingPill,
         BtnMic,
         BtnDeaf,
+        BtnDisconnect,
         BtnStream,
         BtnVolume,
-        BtnMembers,
-        BtnChannels,
-        BtnDisconnect
+        BtnChannels
     };
 
     struct TileUiState {
@@ -66,17 +65,16 @@ private:
     };
 
     struct Layout {
+        RectF left_card;
+        RectF header_ping;
         RectF header_channel;
         RectF header_avatars;
-        RectF header_ping;
         RectF btn_mic;
         RectF btn_deaf;
+        RectF btn_disconnect;
         RectF btn_stream;
         RectF btn_volume;
-        RectF btn_members;
         RectF btn_channels;
-        RectF btn_disconnect;
-        bool show_disconnect = false;
     };
 
     Layout compute_layout(float w, float h, const DiscordSnapshot& snap) const;

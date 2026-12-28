@@ -8,7 +8,7 @@
  */
 import definePlugin from "@utils/types";
 import { findByPropsLazy, findStoreLazy } from "@webpack";
-import { FluxDispatcher, SelectedChannelStore, UserStore, GuildStore, ChannelStore } from "@webpack/common";
+import { FluxDispatcher, SelectedChannelStore, UserStore, GuildStore, ChannelStore, PresenceStore, SelfPresenceStore, UserSettingsProtoStore, UserSettingsActionCreators, RestAPI } from "@webpack/common";
 
 const VoiceStateStore = findStoreLazy("VoiceStateStore");
 const RTCConnectionStore = findStoreLazy("RTCConnectionStore");
@@ -61,9 +61,13 @@ function buildGuildsPayload() {
         }
         voiceChannels.sort((a, b) => (a._catPos - b._catPos) || (a.position - b.position));
         if (voiceChannels.length > 0) {
+            const iconUrl = g.icon
+                ? `https://cdn.discordapp.com/icons/${g.id}/${g.icon}.png?size=64`
+                : "";
             guilds.push({
                 id: g.id,
                 name: g.name,
+                icon_url: iconUrl,
                 channels: voiceChannels
             });
         }
@@ -124,10 +128,25 @@ function buildStatePayload(includeGuilds = false) {
         lastTargetId = "";
     }
 
+    const selfAvatarUrl = me?.avatar
+        ? `https://cdn.discordapp.com/avatars/${me.id}/${me.avatar}.png?size=64`
+        : "";
+    let selfStatus = "online";
+    try {
+        const st = UserSettingsProtoStore?.settings?.status?.status?.value
+            ?? SelfPresenceStore?.getStatus?.()
+            ?? PresenceStore?.getStatus?.(me?.id);
+        if (st === "online" || st === "idle" || st === "dnd" || st === "invisible") {
+            selfStatus = st;
+        }
+    } catch {}
+
     const payload: any = {
         type: "state",
         self_user_id: me?.id ?? "",
         self_username: me?.username ?? "",
+        self_avatar_url: selfAvatarUrl,
+        self_status: selfStatus,
         in_voice: !!channelId,
         guild_id: guildId,
         guild_name: guild?.name ?? "",
@@ -364,6 +383,28 @@ function stopStreamZeroFlicker() {
     }
 }
 
+async function setUserStatus(status: string) {
+    if (status !== "online" && status !== "idle" && status !== "dnd" && status !== "invisible") return;
+    try {
+        const creator = UserSettingsActionCreators?.PreloadedUserSettingsActionCreators;
+        if (typeof creator?.updateAsync === "function") {
+            await creator.updateAsync("status", (s: any) => {
+                s.status = { value: status };
+                s.statusExpiresAtMs = "0";
+                s.statusCreatedAtMs = { value: String(Date.now()) };
+            }, 0);
+            schedulePush(false);
+            return;
+        }
+    } catch {}
+    try {
+        if (typeof RestAPI?.patch === "function") {
+            await RestAPI.patch({ url: "/users/@me/settings", body: { status } });
+            schedulePush(false);
+        }
+    } catch {}
+}
+
 function handleCommand(raw: string) {
     let msg: any;
     try { msg = JSON.parse(raw); } catch { return; }
@@ -404,6 +445,9 @@ function handleCommand(raw: string) {
             return;
         case "stop_stream":
             stopStreamZeroFlicker();
+            return;
+        case "set_status":
+            if (typeof msg.status === "string") void setUserStatus(msg.status);
             return;
     }
     schedulePush(false);
@@ -449,7 +493,11 @@ export default definePlugin({
         FluxDispatcher.subscribe("STREAM_CLOSE", onVoiceEvent);
         FluxDispatcher.subscribe("STREAM_STOP", onVoiceEvent);
         FluxDispatcher.subscribe("MEDIA_ENGINE_SET_GO_LIVE_SOURCE", onVoiceEvent);
+        FluxDispatcher.subscribe("PRESENCE_UPDATES", onVoiceEvent);
+        FluxDispatcher.subscribe("USER_SETTINGS_PROTO_UPDATE", onVoiceEvent);
         FluxDispatcher.subscribe("CHANNEL_UPDATES", onGuildEvent);
+        UserSettingsProtoStore?.addChangeListener?.(onVoiceEvent);
+        SelfPresenceStore?.addChangeListener?.(onVoiceEvent);
         pingTimer = window.setInterval(() => {
             if (SelectedChannelStore.getVoiceChannelId?.()) sendState(false);
         }, 2500);
@@ -469,7 +517,11 @@ export default definePlugin({
         FluxDispatcher.unsubscribe("STREAM_CLOSE", onVoiceEvent);
         FluxDispatcher.unsubscribe("STREAM_STOP", onVoiceEvent);
         FluxDispatcher.unsubscribe("MEDIA_ENGINE_SET_GO_LIVE_SOURCE", onVoiceEvent);
+        FluxDispatcher.unsubscribe("PRESENCE_UPDATES", onVoiceEvent);
+        FluxDispatcher.unsubscribe("USER_SETTINGS_PROTO_UPDATE", onVoiceEvent);
         FluxDispatcher.unsubscribe("CHANNEL_UPDATES", onGuildEvent);
+        UserSettingsProtoStore?.removeChangeListener?.(onVoiceEvent);
+        SelfPresenceStore?.removeChangeListener?.(onVoiceEvent);
         if (reconnectTimer) clearTimeout(reconnectTimer);
         if (pushTimer) clearTimeout(pushTimer);
         if (pingTimer) clearInterval(pingTimer);

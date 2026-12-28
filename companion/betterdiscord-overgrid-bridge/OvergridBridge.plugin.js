@@ -29,11 +29,16 @@ module.exports = class OvergridBridge {
         this.RTCConnectionStore = W.getStore("RTCConnectionStore");
         this.MediaEngineStore = W.getStore("MediaEngineStore");
         this.SpeakingStore = W.getStore("SpeakingStore");
+        this.PresenceStore = W.getStore("PresenceStore");
+        this.SelfPresenceStore = W.getStore("SelfPresenceStore");
+        this.UserSettingsProtoStore = W.getStore("UserSettingsProtoStore");
         this.ApplicationStreamingStore = W.getStore("ApplicationStreamingStore");
         this.VoiceActions = W.getByKeys("toggleSelfMute", "toggleSelfDeaf");
         this.ChannelActions = W.getByKeys("selectVoiceChannel");
         this.AudioSettingsActions = W.getByKeys("setLocalVolume", "toggleLocalMute");
         this.MediaEngineActions = W.getByKeys("setGoLiveSource");
+        this.UserSettingsActionCreators = W.getByKeys("PreloadedUserSettingsActionCreators");
+        this.RestAPI = W.getByKeys("get", "post", "patch");
     }
 
     sendJson(obj) {
@@ -74,7 +79,10 @@ module.exports = class OvergridBridge {
                 }
             }
             voiceChannels.sort((a, b) => (a._catPos - b._catPos) || (a.position - b.position));
-            if (voiceChannels.length > 0) guilds.push({ id: g.id, name: g.name, channels: voiceChannels });
+            if (voiceChannels.length > 0) {
+                const iconUrl = g.icon ? `https://cdn.discordapp.com/icons/${g.id}/${g.icon}.png?size=64` : "";
+                guilds.push({ id: g.id, name: g.name, icon_url: iconUrl, channels: voiceChannels });
+            }
         }
         return guilds;
     }
@@ -122,10 +130,21 @@ module.exports = class OvergridBridge {
             this.lastTargetId = "";
         }
 
+        const selfAvatarUrl = me?.avatar ? `https://cdn.discordapp.com/avatars/${me.id}/${me.avatar}.png?size=64` : "";
+        let selfStatus = "online";
+        try {
+            const st = this.UserSettingsProtoStore?.settings?.status?.status?.value
+                ?? this.SelfPresenceStore?.getStatus?.()
+                ?? this.PresenceStore?.getStatus?.(me?.id);
+            if (st === "online" || st === "idle" || st === "dnd" || st === "invisible") selfStatus = st;
+        } catch {}
+
         const payload = {
             type: "state",
             self_user_id: me?.id ?? "",
             self_username: me?.username ?? "",
+            self_avatar_url: selfAvatarUrl,
+            self_status: selfStatus,
             in_voice: !!channelId,
             guild_id: guildId,
             guild_name: guild?.name ?? "",
@@ -351,6 +370,23 @@ module.exports = class OvergridBridge {
             case "request_sources": void this.sendDesktopSources(); return;
             case "start_stream": void this.startStreamZeroFlicker(msg); return;
             case "stop_stream": this.stopStreamZeroFlicker(); return;
+            case "set_status":
+                if (typeof msg.status === "string") {
+                    const st = msg.status;
+                    if (st === "online" || st === "idle" || st === "dnd" || st === "invisible") {
+                        const creator = this.UserSettingsActionCreators?.PreloadedUserSettingsActionCreators;
+                        if (typeof creator?.updateAsync === "function") {
+                            creator.updateAsync("status", (s) => {
+                                s.status = { value: st };
+                                s.statusExpiresAtMs = "0";
+                                s.statusCreatedAtMs = { value: String(Date.now()) };
+                            }, 0).then(() => this.schedulePush(false)).catch(() => {});
+                        } else if (typeof this.RestAPI?.patch === "function") {
+                            this.RestAPI.patch({ url: "/users/@me/settings", body: { status: st } }).then(() => this.schedulePush(false)).catch(() => {});
+                        }
+                    }
+                }
+                return;
         }
         this.schedulePush(false);
     }
@@ -381,7 +417,8 @@ module.exports = class OvergridBridge {
             "VOICE_STATE_UPDATES", "SPEAKING", "AUDIO_TOGGLE_SELF_MUTE",
             "AUDIO_TOGGLE_SELF_DEAF", "AUDIO_SET_LOCAL_VOLUME", "AUDIO_TOGGLE_LOCAL_MUTE",
             "RTC_CONNECTION_STATE", "STREAM_CREATE", "STREAM_DELETE",
-            "STREAM_CLOSE", "STREAM_STOP", "MEDIA_ENGINE_SET_GO_LIVE_SOURCE"
+            "STREAM_CLOSE", "STREAM_STOP", "MEDIA_ENGINE_SET_GO_LIVE_SOURCE",
+            "PRESENCE_UPDATES", "USER_SETTINGS_PROTO_UPDATE"
         ];
         for (const e of evts) this.FluxDispatcher?.subscribe?.(e, this.onVoiceEvent);
         this.FluxDispatcher?.subscribe?.("CHANNEL_UPDATES", this.onGuildEvent);
@@ -397,7 +434,8 @@ module.exports = class OvergridBridge {
             "VOICE_STATE_UPDATES", "SPEAKING", "AUDIO_TOGGLE_SELF_MUTE",
             "AUDIO_TOGGLE_SELF_DEAF", "AUDIO_SET_LOCAL_VOLUME", "AUDIO_TOGGLE_LOCAL_MUTE",
             "RTC_CONNECTION_STATE", "STREAM_CREATE", "STREAM_DELETE",
-            "STREAM_CLOSE", "STREAM_STOP", "MEDIA_ENGINE_SET_GO_LIVE_SOURCE"
+            "STREAM_CLOSE", "STREAM_STOP", "MEDIA_ENGINE_SET_GO_LIVE_SOURCE",
+            "PRESENCE_UPDATES", "USER_SETTINGS_PROTO_UPDATE"
         ];
         for (const e of evts) this.FluxDispatcher?.unsubscribe?.(e, this.onVoiceEvent);
         this.FluxDispatcher?.unsubscribe?.("CHANNEL_UPDATES", this.onGuildEvent);

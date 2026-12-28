@@ -39,6 +39,357 @@ static float ease_out_quint(float t) {
     return 1.0f - inv * inv * inv * inv * inv;
 }
 
+namespace {
+
+std::string make_guild_monogram(const std::string& name) {
+    auto upper_ascii = [](char c) -> char {
+        return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 'a' + 'A') : c;
+    };
+    auto read_utf8_cp = [](std::string_view sv, size_t pos, size_t& out_len) -> std::string {
+        if (pos >= sv.size()) { out_len = 0; return {}; }
+        unsigned char b0 = static_cast<unsigned char>(sv[pos]);
+        size_t len = 1;
+        if ((b0 & 0xE0) == 0xC0) len = 2;
+        else if ((b0 & 0xF0) == 0xE0) len = 3;
+        else if ((b0 & 0xF8) == 0xF0) len = 4;
+        if (pos + len > sv.size()) len = sv.size() - pos;
+        out_len = len;
+        std::string ch(sv.substr(pos, len));
+        if (len == 1 && ch[0] >= 'a' && ch[0] <= 'z') {
+            ch[0] = static_cast<char>(ch[0] - 'a' + 'A');
+        }
+        return ch;
+    };
+
+    // Trim leading spaces
+    size_t i = 0;
+    while (i < name.size() && name[i] == ' ') ++i;
+    if (i >= name.size()) return "?";
+
+    size_t len1 = 0;
+    std::string c1 = read_utf8_cp(name, i, len1);
+
+    // Look for a second word
+    size_t j = i + len1;
+    while (j < name.size() && name[j] != ' ') ++j;
+    while (j < name.size() && name[j] == ' ') ++j;
+    if (j < name.size()) {
+        size_t len2 = 0;
+        std::string c2 = read_utf8_cp(name, j, len2);
+        return c1 + c2;
+    }
+
+    // Single word: if first 2 bytes are ASCII alphanumeric, return 2 uppercase chars
+    if (len1 == 1 && i + 1 < name.size()) {
+        unsigned char b1 = static_cast<unsigned char>(name[i + 1]);
+        if ((b1 >= 'A' && b1 <= 'Z') || (b1 >= 'a' && b1 <= 'z') || (b1 >= '0' && b1 <= '9')) {
+            std::string res = c1;
+            res.push_back(upper_ascii(name[i + 1]));
+            return res;
+        }
+    }
+    return c1;
+}
+
+void d2d_draw_mic(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float cx, float cy, float sz, uint32_t col, bool muted) {
+    if (!dc || !br) return;
+    br->SetColor(argb_to_d2d(col));
+    float sw = std::max(1.2f, sz * 0.11f);
+
+    // Capsule body
+    float cap_w = sz * 0.30f;
+    float cap_top = cy - sz * 0.40f;
+    float cap_bot = cy + sz * 0.06f;
+    float cap_r = cap_w * 0.5f;
+    dc->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(cx - cap_r, cap_top, cx + cap_r, cap_bot), cap_r, cap_r),
+        br);
+
+    // U-shaped cradle arc
+    ComPtr<ID2D1Factory> fac;
+    dc->GetFactory(&fac);
+    if (fac) {
+        ComPtr<ID2D1PathGeometry> geo;
+        if (SUCCEEDED(fac->CreatePathGeometry(&geo)) && geo) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(geo->Open(&sink)) && sink) {
+                float ar = sz * 0.28f;
+                float ay = cy - sz * 0.06f;
+                sink->BeginFigure(D2D1::Point2F(cx - ar, ay), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddArc(D2D1::ArcSegment(
+                    D2D1::Point2F(cx + ar, ay),
+                    D2D1::SizeF(ar, ar),
+                    0.0f,
+                    D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    D2D1_ARC_SIZE_SMALL));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                if (SUCCEEDED(sink->Close())) {
+                    dc->DrawGeometry(geo.Get(), br, sw);
+                }
+            }
+        }
+    }
+
+    // Stem + base
+    float stem_top = cy + sz * 0.22f;
+    float base_y = cy + sz * 0.38f;
+    dc->DrawLine(D2D1::Point2F(cx, stem_top), D2D1::Point2F(cx, base_y), br, sw);
+    dc->DrawLine(D2D1::Point2F(cx - sz * 0.17f, base_y), D2D1::Point2F(cx + sz * 0.17f, base_y), br, sw);
+
+    if (muted) {
+        dc->DrawLine(D2D1::Point2F(cx - sz * 0.38f, cy - sz * 0.34f),
+                     D2D1::Point2F(cx + sz * 0.38f, cy + sz * 0.36f), br, std::max(1.4f, sz * 0.13f));
+    }
+}
+
+void d2d_draw_headphones(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float cx, float cy, float sz, uint32_t col, bool deafened) {
+    if (!dc || !br) return;
+    br->SetColor(argb_to_d2d(col));
+    float sw = std::max(1.3f, sz * 0.12f);
+
+    ComPtr<ID2D1Factory> fac;
+    dc->GetFactory(&fac);
+    if (fac) {
+        ComPtr<ID2D1PathGeometry> geo;
+        if (SUCCEEDED(fac->CreatePathGeometry(&geo)) && geo) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(geo->Open(&sink)) && sink) {
+                float ar = sz * 0.34f;
+                float ay = cy + sz * 0.04f;
+                sink->BeginFigure(D2D1::Point2F(cx - ar, ay), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddArc(D2D1::ArcSegment(
+                    D2D1::Point2F(cx + ar, ay),
+                    D2D1::SizeF(ar, ar),
+                    0.0f,
+                    D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    D2D1_ARC_SIZE_SMALL));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                if (SUCCEEDED(sink->Close())) {
+                    dc->DrawGeometry(geo.Get(), br, sw);
+                }
+            }
+        }
+    }
+
+    // Left & right earcups
+    float cup_w = sz * 0.19f;
+    float cup_top = cy - sz * 0.02f;
+    float cup_bot = cy + sz * 0.34f;
+    float cup_r = sz * 0.08f;
+    dc->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(cx - sz * 0.40f, cup_top, cx - sz * 0.40f + cup_w, cup_bot), cup_r, cup_r),
+        br);
+    dc->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(cx + sz * 0.40f - cup_w, cup_top, cx + sz * 0.40f, cup_bot), cup_r, cup_r),
+        br);
+
+    if (deafened) {
+        dc->DrawLine(D2D1::Point2F(cx - sz * 0.38f, cy - sz * 0.34f),
+                     D2D1::Point2F(cx + sz * 0.38f, cy + sz * 0.36f), br, std::max(1.4f, sz * 0.13f));
+    }
+}
+
+void d2d_draw_speaker_cone(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float cx, float cy, float sz) {
+    ComPtr<ID2D1Factory> fac;
+    dc->GetFactory(&fac);
+    if (!fac) return;
+    ComPtr<ID2D1PathGeometry> geo;
+    if (FAILED(fac->CreatePathGeometry(&geo)) || !geo) return;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geo->Open(&sink)) || !sink) return;
+
+    float x0 = cx - sz * 0.40f;
+    float x1 = cx - sz * 0.18f;
+    float x2 = cx + sz * 0.04f;
+    sink->BeginFigure(D2D1::Point2F(x0, cy - sz * 0.14f), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(x1, cy - sz * 0.14f));
+    sink->AddLine(D2D1::Point2F(x2, cy - sz * 0.33f));
+    sink->AddLine(D2D1::Point2F(x2, cy + sz * 0.33f));
+    sink->AddLine(D2D1::Point2F(x1, cy + sz * 0.14f));
+    sink->AddLine(D2D1::Point2F(x0, cy + sz * 0.14f));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    if (SUCCEEDED(sink->Close())) {
+        dc->FillGeometry(geo.Get(), br);
+    }
+}
+
+void d2d_draw_sound_waves(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float cx, float cy, float sz, int count) {
+    ComPtr<ID2D1Factory> fac;
+    dc->GetFactory(&fac);
+    if (!fac) return;
+    float sw = std::max(1.1f, sz * 0.10f);
+    for (int i = 0; i < count; ++i) {
+        float r = (i == 0) ? (sz * 0.22f) : (sz * 0.38f);
+        float ox = cx + sz * 0.04f;
+        float dx = r * 0.65f;
+        float dy = r * 0.72f;
+        ComPtr<ID2D1PathGeometry> geo;
+        if (FAILED(fac->CreatePathGeometry(&geo)) || !geo) continue;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (FAILED(geo->Open(&sink)) || !sink) continue;
+        sink->BeginFigure(D2D1::Point2F(ox + dx * 0.45f, cy - dy), D2D1_FIGURE_BEGIN_HOLLOW);
+        sink->AddArc(D2D1::ArcSegment(
+            D2D1::Point2F(ox + dx * 0.45f, cy + dy),
+            D2D1::SizeF(r, r),
+            0.0f,
+            D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            D2D1_ARC_SIZE_SMALL));
+        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        if (SUCCEEDED(sink->Close())) {
+            dc->DrawGeometry(geo.Get(), br, sw);
+        }
+    }
+}
+
+void d2d_draw_volume(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float cx, float cy, float sz, uint32_t col, bool muted) {
+    if (!dc || !br) return;
+    br->SetColor(argb_to_d2d(col));
+    d2d_draw_speaker_cone(dc, br, cx, cy, sz);
+    if (muted) {
+        float sw = std::max(1.3f, sz * 0.11f);
+        float rx = cx + sz * 0.26f;
+        float d = sz * 0.14f;
+        dc->DrawLine(D2D1::Point2F(rx - d, cy - d), D2D1::Point2F(rx + d, cy + d), br, sw);
+        dc->DrawLine(D2D1::Point2F(rx + d, cy - d), D2D1::Point2F(rx - d, cy + d), br, sw);
+        // Clear diagonal mute slash across the speaker icon (matches Mic & Headphones)
+        dc->DrawLine(D2D1::Point2F(cx - sz * 0.42f, cy - sz * 0.36f),
+                     D2D1::Point2F(cx + sz * 0.32f, cy + sz * 0.36f), br, std::max(1.5f, sz * 0.13f));
+    } else {
+        d2d_draw_sound_waves(dc, br, cx, cy, sz, 2);
+    }
+}
+
+void d2d_draw_status_badge(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br,
+                           float cx, float cy, float r, const std::string& status,
+                           uint32_t cutout_col, const UiPalette& pal) {
+    if (!dc || !br) return;
+    if (status == "idle") {
+        br->SetColor(argb_to_d2d(pal.amber));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), br);
+        // Moon crescent cutout
+        br->SetColor(argb_to_d2d(cutout_col));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - r * 0.36f, cy - r * 0.34f), r * 0.68f, r * 0.68f), br);
+    } else if (status == "dnd") {
+        br->SetColor(argb_to_d2d(pal.red));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), br);
+        // Do Not Disturb horizontal minus bar
+        br->SetColor(argb_to_d2d(cutout_col));
+        float bw = r * 1.15f;
+        float bh = std::max(1.8f, r * 0.38f);
+        dc->FillRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(cx - bw * 0.5f, cy - bh * 0.5f, cx + bw * 0.5f, cy + bh * 0.5f), bh * 0.5f, bh * 0.5f),
+            br);
+    } else if (status == "invisible") {
+        br->SetColor(argb_to_d2d(pal.text_secondary));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), br);
+        // Hollow ring center
+        br->SetColor(argb_to_d2d(cutout_col));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r * 0.50f, r * 0.50f), br);
+    } else {
+        // Default: online
+        br->SetColor(argb_to_d2d(pal.green));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), br);
+    }
+}
+
+uint32_t status_accent_color(const std::string& status, const UiPalette& pal) {
+    if (status == "idle") return pal.amber;
+    if (status == "dnd") return pal.red;
+    if (status == "invisible") return pal.text_secondary;
+    return pal.green;
+}
+
+const char* status_display_label(const std::string& status) {
+    if (status == "idle") return "Нет на месте";
+    if (status == "dnd") return "Не беспокоить";
+    if (status == "invisible") return "Невидимка";
+    return "В сети";
+}
+
+void d2d_draw_speaker_sm(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float cx, float cy, float sz, uint32_t col) {
+    if (!dc || !br) return;
+    br->SetColor(argb_to_d2d(col));
+    d2d_draw_speaker_cone(dc, br, cx, cy, sz);
+    d2d_draw_sound_waves(dc, br, cx, cy, sz, 2);
+}
+
+void d2d_draw_refresh(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float cx, float cy, float sz, uint32_t col) {
+    if (!dc || !br) return;
+    br->SetColor(argb_to_d2d(col));
+    float r = sz * 0.34f;
+    float sw = std::max(1.3f, sz * 0.115f);
+
+    ComPtr<ID2D1Factory> fac;
+    dc->GetFactory(&fac);
+    if (fac) {
+        ComPtr<ID2D1PathGeometry> geo;
+        if (SUCCEEDED(fac->CreatePathGeometry(&geo)) && geo) {
+            ComPtr<ID2D1GeometrySink> sink;
+            if (SUCCEEDED(geo->Open(&sink)) && sink) {
+                // Arc from ~15 deg (right-bottom) clockwise around to ~-50 deg (top-right)
+                float a0 = 0.35f;
+                float a1 = -0.80f;
+                D2D1_POINT_2F p0 = D2D1::Point2F(cx + std::cos(a0) * r, cy + std::sin(a0) * r);
+                D2D1_POINT_2F p1 = D2D1::Point2F(cx + std::cos(a1) * r, cy + std::sin(a1) * r);
+                sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                sink->AddArc(D2D1::ArcSegment(
+                    p1,
+                    D2D1::SizeF(r, r),
+                    0.0f,
+                    D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    D2D1_ARC_SIZE_LARGE));
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                if (SUCCEEDED(sink->Close())) {
+                    dc->DrawGeometry(geo.Get(), br, sw);
+                }
+
+                // Crisp chevron arrowhead at top-right tip p1
+                float ah = sz * 0.17f;
+                dc->DrawLine(p1, D2D1::Point2F(p1.x - ah * 1.15f, p1.y - ah * 0.12f), br, sw);
+                dc->DrawLine(p1, D2D1::Point2F(p1.x + ah * 0.08f, p1.y - ah * 1.10f), br, sw);
+            }
+        }
+    }
+}
+
+void d2d_draw_close(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float cx, float cy, float sz, uint32_t col) {
+    if (!dc || !br) return;
+    br->SetColor(argb_to_d2d(col));
+    float d = sz * 0.32f;
+    float sw = std::max(1.3f, sz * 0.12f);
+    dc->DrawLine(D2D1::Point2F(cx - d, cy - d), D2D1::Point2F(cx + d, cy + d), br, sw);
+    dc->DrawLine(D2D1::Point2F(cx + d, cy - d), D2D1::Point2F(cx - d, cy + d), br, sw);
+}
+
+void d2d_draw_discord_mark(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* br, float cx, float cy, float sz, uint32_t col, uint32_t eye_col) {
+    if (!dc || !br) return;
+    br->SetColor(argb_to_d2d(col));
+    // Clean stylized Discord Clyde emblem (rounded body + curved ears + two bright eyes)
+    float bw = sz * 0.44f;
+    float bh = sz * 0.30f;
+    dc->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(cx - bw, cy - bh, cx + bw, cy + bh), sz * 0.22f, sz * 0.22f),
+        br);
+    // Subtle lower cheeks
+    float leg_w = sz * 0.24f;
+    float leg_h = sz * 0.18f;
+    dc->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(cx - bw * 0.94f, cy + bh * 0.28f, cx - bw * 0.94f + leg_w, cy + bh * 0.28f + leg_h), sz * 0.08f, sz * 0.08f),
+        br);
+    dc->FillRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(cx + bw * 0.94f - leg_w, cy + bh * 0.28f, cx + bw * 0.94f, cy + bh * 0.28f + leg_h), sz * 0.08f, sz * 0.08f),
+        br);
+    // Two circular eyes
+    br->SetColor(argb_to_d2d(eye_col));
+    float er = sz * 0.095f;
+    float ex = sz * 0.165f;
+    float ey = cy + sz * 0.02f;
+    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - ex, ey), er, er), br);
+    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + ex, ey), er, er), br);
+}
+
+} // namespace
+
 BubbleWindow::BubbleWindow(const OvergridHostApi* api, DiscordHub& hub)
     : api_(api), hub_(hub) {}
 
@@ -425,40 +776,50 @@ void BubbleWindow::compute_bubble_size(float& out_w_dip, float& out_h_dip) const
     auto snap = hub_.snapshot();
     switch (kind_) {
         case BubbleKind::Members: {
-            out_w_dip = 304.0f;
-            float rows = static_cast<float>(std::clamp<size_t>(snap->members.size(), 1, 6));
-            out_h_dip = std::clamp(52.0f + rows * 52.0f + 12.0f, 118.0f, 380.0f);
+            out_w_dip = 312.0f;
+            if (snap->members.empty()) {
+                out_h_dip = 116.0f;
+            } else {
+                float rows_h = 0.0f;
+                for (const auto& m : snap->members) {
+                    bool expanded = (!m.is_self && !expanded_member_id_.empty() && m.user_id == expanded_member_id_);
+                    rows_h += expanded ? 80.0f : 42.0f;
+                }
+                out_h_dip = std::clamp(44.0f + rows_h + 12.0f, 116.0f, 388.0f);
+            }
             break;
         }
         case BubbleKind::Channels: {
-            out_w_dip = 404.0f;
+            out_w_dip = 396.0f;
             out_h_dip = 356.0f;
             break;
         }
         case BubbleKind::ScreenShare: {
-            out_w_dip = 336.0f;
-            float base_h = 358.0f;
-            if (snap->streaming) base_h += 42.0f;
+            out_w_dip = 348.0f;
+            float base_h = 388.0f;
             if (ss_show_keybind_setup_ && !snap->bridge_connected) base_h += 82.0f;
             out_h_dip = base_h;
             break;
         }
         case BubbleKind::Volume: {
-            out_w_dip = 286.0f;
-            out_h_dip = (snap->rpc_connected || snap->bridge_connected) ? 210.0f : 114.0f;
+            out_w_dip = 300.0f;
+            out_h_dip = (snap->rpc_connected || snap->bridge_connected) ? 264.0f : 134.0f;
             break;
         }
         case BubbleKind::Ping: {
-            out_w_dip = 286.0f;
-            out_h_dip = 218.0f;
+            out_w_dip = 304.0f;
+            out_h_dip = 240.0f;
             break;
         }
         case BubbleKind::Auth: {
-            out_w_dip = 376.0f;
-            float base_h = 288.0f;
-            if (snap->oauth_logged_in || snap->bridge_connected) base_h += 42.0f;
-            if (!auth_validation_err_.empty()) base_h += 20.0f;
-            out_h_dip = base_h;
+            out_w_dip = 364.0f;
+            if (!auth_tab_api_) {
+                out_h_dip = auth_status_menu_open_ ? 408.0f : 268.0f;
+            } else {
+                float base_h = 312.0f;
+                if (!auth_validation_err_.empty()) base_h += 20.0f;
+                out_h_dip = base_h;
+            }
             break;
         }
         default:
@@ -592,9 +953,12 @@ void BubbleWindow::set_activatable(bool activatable) {
 
 void BubbleWindow::init_auth_form() {
     auto cfg = hub_.config().get();
+    auto snap = hub_.snapshot();
+    auth_tab_api_ = !(snap->oauth_logged_in || snap->bridge_connected);
+    auth_status_menu_open_ = false;
     auth_client_id_ = cfg.rpc_client_id;
     auth_caret_ = auth_client_id_.size();
-    auth_input_focused_ = true;
+    auth_input_focused_ = auth_tab_api_;
     auth_select_all_ = false;
     auth_rpc_scopes_ = cfg.request_rpc_scopes;
     auth_copied_until_sec_ = 0.0;
@@ -681,6 +1045,7 @@ void BubbleWindow::toggle(BubbleKind kind, const BubbleAnchor& anchor, const UiP
     has_palette_ = true;
     scroll_y_ = 0.0f;
     guild_scroll_y_ = 0.0f;
+    expanded_member_id_.clear();
     drag_kind_ = DragKind::None;
     mouse_tracked_.store(false, std::memory_order_relaxed);
     last_hover_ = {};
@@ -716,6 +1081,7 @@ void BubbleWindow::toggle(BubbleKind kind, const BubbleAnchor& anchor, const UiP
 void BubbleWindow::hide(bool immediate) {
     if (!visible_ || !hwnd_) return;
     drag_kind_ = DragKind::None;
+    auth_status_menu_open_ = false;
     auth_input_focused_ = false;
     auth_select_all_ = false;
     set_activatable(false);
@@ -827,7 +1193,7 @@ void BubbleWindow::on_timer() {
                 need_timer = true;
             }
         }
-        if (auth_input_focused_) {
+        if (auth_tab_api_ && auth_input_focused_) {
             set_timer_interval(500);
             render();
             return;
@@ -900,31 +1266,70 @@ void BubbleWindow::draw_text(ID2D1DeviceContext* dc, const std::string& utf8, co
     dc->DrawTextW(ws.c_str(), static_cast<UINT32>(ws.size()), tf.Get(), rc, brush_.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
-void BubbleWindow::draw_slider(ID2D1DeviceContext* dc, float x, float y, float w, float h,
-                               float norm_0_1, uint32_t fill_col, float peak_0_1) {
-    norm_0_1 = std::clamp(norm_0_1, 0.0f, 1.0f);
-    float track_h = 5.0f;
-    float ty = y + (h - track_h) * 0.5f;
+float BubbleWindow::measure_text_width(const std::string& utf8, float size, bool bold, bool mono) const {
+    if (!dwrite_ || utf8.empty()) return 0.0f;
+    std::wstring ws = utf8_to_wide(utf8);
+    ComPtr<IDWriteTextFormat> tf;
+    if (FAILED(dwrite_->CreateTextFormat(
+            mono ? L"Cascadia Mono" : L"Segoe UI",
+            nullptr,
+            bold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            L"",
+            &tf)) || !tf) {
+        return static_cast<float>(utf8.size()) * size * 0.55f;
+    }
+    tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(dwrite_->CreateTextLayout(ws.c_str(), static_cast<UINT32>(ws.size()), tf.Get(),
+                                         2000.0f, size * 2.0f, &layout)) || !layout) {
+        return static_cast<float>(utf8.size()) * size * 0.55f;
+    }
+    DWRITE_TEXT_METRICS tm{};
+    if (SUCCEEDED(layout->GetMetrics(&tm))) {
+        return tm.widthIncludingTrailingWhitespace;
+    }
+    return static_cast<float>(utf8.size()) * size * 0.55f;
+}
 
-    brush_->SetColor(argb_to_d2d(0xFF2D313D));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, ty, x + w, ty + track_h), 2.5f, 2.5f), brush_.Get());
+void BubbleWindow::draw_slider(ID2D1DeviceContext* dc, float x, float y, float w, float h,
+                               float norm_0_1, uint32_t fill_col, float peak_0_1,
+                               bool show_center_detent) {
+    norm_0_1 = std::clamp(norm_0_1, 0.0f, 1.0f);
+    float track_h = 4.5f;
+    float ty = y + (h - track_h) * 0.5f;
+    float tr = track_h * 0.5f;
+
+    brush_->SetColor(argb_to_d2d(0xFF3A3A3A));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, ty, x + w, ty + track_h), tr, tr), brush_.Get());
+
+    if (show_center_detent && w > 12.0f) {
+        float dx = x + w * 0.5f;
+        float cy = y + h * 0.5f;
+        brush_->SetColor(argb_to_d2d(0x4DFFFFFF));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(dx - 0.75f, cy - 5.0f, dx + 0.75f, cy + 5.0f), 0.75f, 0.75f), brush_.Get());
+    }
 
     if (peak_0_1 > 0.01f) {
         float pw = w * std::clamp(peak_0_1, 0.0f, 1.0f);
         brush_->SetColor(argb_to_d2d(with_alpha(pal_.green, 0x55)));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, ty, x + pw, ty + track_h), 2.5f, 2.5f), brush_.Get());
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, ty, x + pw, ty + track_h), tr, tr), brush_.Get());
     }
 
-    float fw = std::max(4.0f, w * norm_0_1);
-    brush_->SetColor(argb_to_d2d(fill_col));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, ty, x + fw, ty + track_h), 2.5f, 2.5f), brush_.Get());
+    if (norm_0_1 > 0.002f) {
+        float fw = std::max(track_h, w * norm_0_1);
+        brush_->SetColor(argb_to_d2d(fill_col));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, ty, x + fw, ty + track_h), tr, tr), brush_.Get());
+    }
 
     float kx = x + w * norm_0_1;
     float ky = y + h * 0.5f;
     brush_->SetColor(argb_to_d2d(0xFFFFFFFF));
-    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, ky), 6.0f, 6.0f), brush_.Get());
-    brush_->SetColor(argb_to_d2d(fill_col));
-    dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(kx, ky), 6.0f, 6.0f), brush_.Get(), 1.5f);
+    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, ky), 5.5f, 5.5f), brush_.Get());
+    brush_->SetColor(argb_to_d2d(0xFF1D1D1D));
+    dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(kx, ky), 5.5f, 5.5f), brush_.Get(), 1.5f);
 }
 
 BubbleWindow::HoverHit BubbleWindow::hit_test_hover(float x, float y) const {
@@ -977,20 +1382,28 @@ void BubbleWindow::render() {
         D2D1::Matrix3x2F::Translation(0.0f, slide);
     dc->SetTransform(mat);
 
-    // Outer glass bubble card
+    // Outer glass bubble card (Overgrid Milanote Charcoal shell)
     const float pad = 1.0f;
-    const float rad = 14.0f;
+    const float rad = 16.0f;
     D2D1_ROUNDED_RECT bg_rr = D2D1::RoundedRect(
         D2D1::RectF(pad, pad, width_dip_ - pad, height_dip_ - pad), rad, rad);
 
-    uint8_t bg_alpha = static_cast<uint8_t>(std::round(238.0f * ease));
+    uint8_t bg_alpha = static_cast<uint8_t>(std::round(247.0f * ease));
     brush_->SetColor(argb_to_d2d(with_alpha(pal_.bg_surface, bg_alpha)));
     dc->FillRoundedRectangle(bg_rr, brush_.Get());
 
     // Subtle crisp glass border
-    uint8_t brd_alpha = static_cast<uint8_t>(std::round(64.0f * ease));
-    brush_->SetColor(argb_to_d2d(with_alpha(0x00FFFFFF, brd_alpha)));
+    uint8_t brd_alpha = static_cast<uint8_t>(std::round(62.0f * ease));
+    brush_->SetColor(argb_to_d2d(with_alpha(pal_.border_bubble, brd_alpha)));
     dc->DrawRoundedRectangle(bg_rr, brush_.Get(), 1.0f);
+
+    // Subtle 1px inner top highlight line for crisp Overgrid glass depth
+    uint8_t hi_alpha = static_cast<uint8_t>(std::round(18.0f * ease));
+    brush_->SetColor(argb_to_d2d(with_alpha(0x00FFFFFF, hi_alpha)));
+    dc->DrawLine(
+        D2D1::Point2F(pad + rad, pad + 1.0f),
+        D2D1::Point2F(width_dip_ - pad - rad, pad + 1.0f),
+        brush_.Get(), 1.0f);
 
     if (ease > 0.15f) {
         switch (kind_) {
@@ -1019,155 +1432,310 @@ void BubbleWindow::render() {
 
 void BubbleWindow::render_members(ID2D1DeviceContext* dc, const DiscordSnapshot& snap, float w, float h) {
     // Header
-    std::string hdr = snap.in_voice
-        ? ("Участники · " + std::to_string(snap.members.size()))
-        : "Участники канала";
-    draw_text(dc, hdr, D2D1::RectF(14, 10, w - 50, 32), 13.0f, true, false, pal_.text_primary);
-
-    if (snap.in_voice) {
-        draw_text(dc, snap.channel_name, D2D1::RectF(14, 28, w - 14, 44), 10.5f, false, false, pal_.text_secondary);
+    int speaking_count = 0;
+    for (const auto& m : snap.members) {
+        if (m.speaking) ++speaking_count;
     }
 
-    float list_top = 48.0f;
-    float list_h = h - list_top - 10.0f;
-    dc->PushAxisAlignedClip(D2D1::RectF(8, list_top, w - 8, h - 8), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    std::string hdr = snap.in_voice
+        ? (snap.channel_name + " · " + std::to_string(snap.members.size()))
+        : "Участники канала";
+    float hdr_right = (speaking_count > 0) ? (w - 94.0f) : (w - 14.0f);
+    draw_text(dc, hdr, D2D1::RectF(14.0f, 10.0f, hdr_right, 36.0f), 13.0f, true, false, pal_.text_primary);
+
+    if (speaking_count > 0) {
+        std::string spk_lbl = (speaking_count == 1)
+            ? "1 говорит"
+            : (std::to_string(speaking_count) + " говорят");
+        draw_text(dc, spk_lbl, D2D1::RectF(w - 96.0f, 10.0f, w - 14.0f, 36.0f),
+                  10.5f, true, false, pal_.green, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
+
+    // Subtle header bottom divider
+    brush_->SetColor(argb_to_d2d(pal_.border));
+    dc->DrawLine(D2D1::Point2F(12.0f, 39.0f), D2D1::Point2F(w - 12.0f, 39.0f), brush_.Get(), 1.0f);
+
+    const float list_top = 44.0f;
+    const float list_h = h - list_top - 10.0f;
+    dc->PushAxisAlignedClip(D2D1::RectF(8.0f, list_top, w - 8.0f, h - 8.0f), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     if (snap.members.empty()) {
         std::string empty_msg = snap.in_voice ? "Нет данных об участниках" : "Подключитесь к голосовому каналу";
-        draw_text(dc, empty_msg, D2D1::RectF(14, list_top + 12, w - 14, list_top + 48), 12.0f, false, false,
-                  pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw_text(dc, empty_msg, D2D1::RectF(14.0f, list_top + 10.0f, w - 14.0f, list_top + 48.0f),
+                  11.5f, false, false, pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
         max_scroll_y_ = 0.0f;
-    } else {
-        float row_h = 50.0f;
-        float content_h = static_cast<float>(snap.members.size()) * row_h;
-        max_scroll_y_ = std::max(0.0f, content_h - list_h);
-        scroll_y_ = std::clamp(scroll_y_, 0.0f, max_scroll_y_);
+        dc->PopAxisAlignedClip();
+        return;
+    }
 
-        float y = list_top - scroll_y_;
-        for (const auto& m : snap.members) {
-            if (y + row_h < list_top - 4 || y > h) {
-                y += row_h;
-                continue;
-            }
-            HitRect row_rc{ 10, y + 2, w - 20, row_h - 4 };
-            hover_rects_.push_back(row_rc);
-            bool hov = row_rc.contains(hover_x_, hover_y_);
-            brush_->SetColor(argb_to_d2d(hov ? pal_.bg_hover : pal_.bg_elevated));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(row_rc.x, row_rc.y, row_rc.x + row_rc.w, row_rc.y + row_rc.h), 9, 9), brush_.Get());
+    float content_h = 0.0f;
+    for (const auto& m : snap.members) {
+        bool expanded = (!m.is_self && !expanded_member_id_.empty() && m.user_id == expanded_member_id_);
+        content_h += expanded ? 80.0f : 42.0f;
+    }
+    max_scroll_y_ = std::max(0.0f, content_h - list_h);
+    scroll_y_ = std::clamp(scroll_y_, 0.0f, max_scroll_y_);
 
-            // Avatar circle (hardware-antialiased ID2D1BitmapBrush — avoids expensive PushLayer per avatar!)
-            float av_cx = row_rc.x + 22.0f;
-            float av_cy = row_rc.y + row_rc.h * 0.5f;
-            float av_r = 14.0f;
-
-            auto av_bmp = hub_.avatars().get_or_fetch(m.avatar_url);
-            if (av_bmp) {
-                if (CachedD2DBitmap* cached = get_or_upload_bitmap(dc, av_bmp->cache_key, av_bmp->bgra.data(), av_bmp->width, av_bmp->height)) {
-                    if (cached->brush) {
-                        float sx = (av_r * 2.0f) / static_cast<float>(av_bmp->width);
-                        float sy = (av_r * 2.0f) / static_cast<float>(av_bmp->height);
-                        cached->brush->SetTransform(
-                            D2D1::Matrix3x2F::Scale(sx, sy) *
-                            D2D1::Matrix3x2F::Translation(av_cx - av_r, av_cy - av_r));
-                        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(av_cx, av_cy), av_r, av_r), cached->brush.Get());
-                    } else if (cached->bmp) {
-                        dc->DrawBitmap(cached->bmp.Get(), D2D1::RectF(av_cx - av_r, av_cy - av_r, av_cx + av_r, av_cy + av_r));
-                    }
+    auto draw_avatar = [&](const VoiceMember& m, float cx, float cy, float r) {
+        auto av_bmp = hub_.avatars().get_or_fetch(m.avatar_url);
+        if (av_bmp) {
+            if (CachedD2DBitmap* cached = get_or_upload_bitmap(dc, av_bmp->cache_key, av_bmp->bgra.data(), av_bmp->width, av_bmp->height)) {
+                if (cached->brush) {
+                    float sx = (r * 2.0f) / static_cast<float>(av_bmp->width);
+                    float sy = (r * 2.0f) / static_cast<float>(av_bmp->height);
+                    cached->brush->SetTransform(
+                        D2D1::Matrix3x2F::Scale(sx, sy) *
+                        D2D1::Matrix3x2F::Translation(cx - r, cy - r));
+                    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), cached->brush.Get());
+                } else if (cached->bmp) {
+                    dc->DrawBitmap(cached->bmp.Get(), D2D1::RectF(cx - r, cy - r, cx + r, cy + r));
                 }
-            } else {
-                brush_->SetColor(argb_to_d2d(pal_.accent));
-                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(av_cx, av_cy), av_r, av_r), brush_.Get());
-                std::string init = utf8_first_char(m.display_name);
-                draw_text(dc, init, D2D1::RectF(av_cx - av_r, av_cy - av_r, av_cx + av_r, av_cy + av_r),
-                          12.0f, true, false, 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
-
-            // Speaking ring
-            if (m.speaking) {
-                brush_->SetColor(argb_to_d2d(pal_.green));
-                dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(av_cx, av_cy), av_r + 2.0f, av_r + 2.0f), brush_.Get(), 2.2f);
-            }
-
-            // Name & status tags
-            float text_x = row_rc.x + 44.0f;
-            std::string name_line = m.display_name + (m.is_self ? " (Вы)" : "");
-            draw_text(dc, name_line, D2D1::RectF(text_x, row_rc.y + 4, row_rc.x + row_rc.w - 48, row_rc.y + 21),
-                      12.0f, true, false, m.local_mute ? pal_.text_muted : pal_.text_primary);
-
-            std::string badges;
-            if (m.streaming) badges += "LIVE ";
-            if (m.self_deaf || m.server_deaf) badges += "DEAF ";
-            else if (m.self_mute || m.server_mute) badges += "MUTE ";
-            if (!badges.empty()) {
-                draw_text(dc, badges, D2D1::RectF(row_rc.x + row_rc.w - 58, row_rc.y + 5, row_rc.x + row_rc.w - 8, row_rc.y + 19),
-                          9.5f, true, true, m.streaming ? pal_.accent : pal_.red, DWRITE_TEXT_ALIGNMENT_TRAILING);
-            }
-
-            // Per-user local mute toggle + volume slider (for other users)
-            if (!m.is_self) {
-                float disp_vol = (drag_kind_ == DragKind::MemberVol && drag_user_id_ == m.user_id)
-                                 ? drag_value_ : m.local_volume;
-                HitRect mute_btn{ text_x, row_rc.y + 24, 34, 16 };
-                bool mhov = mute_btn.contains(hover_x_, hover_y_);
-                brush_->SetColor(argb_to_d2d(m.local_mute ? pal_.red_soft : (mhov ? 0x30FFFFFF : 0x18FFFFFF)));
-                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(mute_btn.x, mute_btn.y, mute_btn.x + mute_btn.w, mute_btn.y + mute_btn.h), 4, 4), brush_.Get());
-                draw_text(dc, m.local_mute ? "OFF" : (std::to_string(static_cast<int>(std::round(disp_vol))) + "%"),
-                          D2D1::RectF(mute_btn.x, mute_btn.y, mute_btn.x + mute_btn.w, mute_btn.y + mute_btn.h),
-                          9.0f, true, true, m.local_mute ? pal_.red : pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
-
-                std::string uid = m.user_id;
-                float cur_vol = disp_vol;
-                bool cur_lm = m.local_mute;
-                actions_.push_back({ mute_btn, [this, uid, cur_vol, cur_lm] {
-                    hub_.set_member_volume(uid, cur_vol, !cur_lm);
-                }});
-
-                HitRect trk{ text_x + 42, row_rc.y + 24, row_rc.w - 94, 16 };
-                draw_slider(dc, trk.x, trk.y, trk.w, trk.h, disp_vol / 200.0f,
-                            m.local_mute ? pal_.text_muted : pal_.accent);
-                sliders_.push_back({ DragKind::MemberVol, uid, trk, 0.0f, 200.0f });
-            } else {
-                draw_text(dc, m.self_deaf ? "Звук отключён" : (m.self_mute ? "Микрофон выкл." : "В голосе"),
-                          D2D1::RectF(text_x, row_rc.y + 24, row_rc.x + row_rc.w - 10, row_rc.y + 40),
-                          10.5f, false, false, pal_.text_secondary);
-            }
-
-            y += row_h;
+        } else {
+            brush_->SetColor(argb_to_d2d(pal_.accent));
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), brush_.Get());
+            std::string init = utf8_first_char(m.display_name);
+            draw_text(dc, init, D2D1::RectF(cx - r, cy - r, cx + r, cy + r),
+                      10.5f, true, false, 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
+        if (m.speaking) {
+            brush_->SetColor(argb_to_d2d(pal_.green));
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r + 1.8f, r + 1.8f), brush_.Get(), 1.8f);
+        }
+    };
+
+    float y = list_top - scroll_y_;
+    for (const auto& m : snap.members) {
+        bool expanded = (!m.is_self && !expanded_member_id_.empty() && m.user_id == expanded_member_id_);
+        float stride = expanded ? 80.0f : 42.0f;
+        float card_h = expanded ? 76.0f : 38.0f;
+        if (y + stride < list_top - 4.0f || y > h) {
+            y += stride;
+            continue;
+        }
+
+        HitRect row_rc{ 10.0f, y, w - 20.0f, card_h };
+        D2D1_RECT_F rrect = D2D1::RectF(row_rc.x, row_rc.y, row_rc.x + row_rc.w, row_rc.y + row_rc.h);
+
+        if (m.is_self) {
+            // Self row (non-expandable)
+            uint32_t bg = m.speaking ? with_alpha(pal_.green, 0x1A) : pal_.bg_card;
+            uint32_t brd = m.speaking ? pal_.green_border : pal_.border;
+            brush_->SetColor(argb_to_d2d(bg));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(rrect, 9.0f, 9.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(brd));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(rrect, 9.0f, 9.0f), brush_.Get(), 1.0f);
+
+            float av_cx = row_rc.x + 20.0f;
+            float av_cy = row_rc.y + 19.0f;
+            draw_avatar(m, av_cx, av_cy, 12.0f);
+
+            float right_x = row_rc.x + row_rc.w - 8.0f;
+            bool is_deaf = (m.self_deaf || m.server_deaf);
+            bool is_mute = (m.self_mute || m.server_mute);
+            if (is_deaf) {
+                d2d_draw_headphones(dc, brush_.Get(), right_x - 8.0f, av_cy, 13.0f, pal_.red, true);
+                right_x -= 20.0f;
+            } else if (is_mute) {
+                d2d_draw_mic(dc, brush_.Get(), right_x - 8.0f, av_cy, 13.0f, pal_.red, true);
+                right_x -= 20.0f;
+            }
+            if (m.streaming) {
+                D2D1_RECT_F live_rc = D2D1::RectF(right_x - 34.0f, av_cy - 8.0f, right_x, av_cy + 8.0f);
+                brush_->SetColor(argb_to_d2d(pal_.green_soft));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(live_rc, 4.0f, 4.0f), brush_.Get());
+                brush_->SetColor(argb_to_d2d(pal_.green_border));
+                dc->DrawRoundedRectangle(D2D1::RoundedRect(live_rc, 4.0f, 4.0f), brush_.Get(), 1.0f);
+                draw_text(dc, "LIVE", live_rc, 8.5f, true, true, pal_.green, DWRITE_TEXT_ALIGNMENT_CENTER);
+                right_x -= 40.0f;
+            }
+
+            std::string name_line = m.display_name + " (Вы)";
+            draw_text(dc, name_line, D2D1::RectF(row_rc.x + 40.0f, row_rc.y, right_x - 4.0f, row_rc.y + card_h),
+                      11.5f, true, false, pal_.text_primary);
+        } else if (!expanded) {
+            // Other member — Collapsed compact row
+            bool hov = row_rc.contains(hover_x_, hover_y_);
+            uint32_t bg = m.speaking ? with_alpha(pal_.green, hov ? 0x24 : 0x16)
+                                     : (hov ? pal_.bg_hover : pal_.bg_card);
+            uint32_t brd = m.speaking ? pal_.green_border : (hov ? pal_.border_strong : pal_.border);
+            brush_->SetColor(argb_to_d2d(bg));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(rrect, 9.0f, 9.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(brd));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(rrect, 9.0f, 9.0f), brush_.Get(), 1.0f);
+
+            float av_cx = row_rc.x + 20.0f;
+            float av_cy = row_rc.y + 19.0f;
+            draw_avatar(m, av_cx, av_cy, 12.0f);
+
+            float disp_vol = (drag_kind_ == DragKind::MemberVol && drag_user_id_ == m.user_id)
+                             ? drag_value_ : m.local_volume;
+            int pct = static_cast<int>(std::round(disp_vol));
+            std::string vol_txt = m.local_mute ? "OFF" : (std::to_string(pct) + "%");
+
+            float right_x = row_rc.x + row_rc.w - 8.0f;
+            draw_text(dc, vol_txt, D2D1::RectF(right_x - 36.0f, row_rc.y, right_x, row_rc.y + card_h),
+                      10.0f, true, true, m.local_mute ? pal_.red : pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            right_x -= 40.0f;
+
+            bool is_deaf = (m.self_deaf || m.server_deaf);
+            bool is_mute = (m.self_mute || m.server_mute);
+            if (is_deaf) {
+                d2d_draw_headphones(dc, brush_.Get(), right_x - 7.0f, av_cy, 12.5f, pal_.red, true);
+                right_x -= 18.0f;
+            } else if (is_mute) {
+                d2d_draw_mic(dc, brush_.Get(), right_x - 7.0f, av_cy, 12.5f, pal_.red, true);
+                right_x -= 18.0f;
+            }
+            if (m.streaming) {
+                D2D1_RECT_F live_rc = D2D1::RectF(right_x - 32.0f, av_cy - 8.0f, right_x, av_cy + 8.0f);
+                brush_->SetColor(argb_to_d2d(pal_.green_soft));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(live_rc, 4.0f, 4.0f), brush_.Get());
+                brush_->SetColor(argb_to_d2d(pal_.green_border));
+                dc->DrawRoundedRectangle(D2D1::RoundedRect(live_rc, 4.0f, 4.0f), brush_.Get(), 1.0f);
+                draw_text(dc, "LIVE", live_rc, 8.5f, true, true, pal_.green, DWRITE_TEXT_ALIGNMENT_CENTER);
+                right_x -= 38.0f;
+            }
+
+            draw_text(dc, m.display_name, D2D1::RectF(row_rc.x + 40.0f, row_rc.y, right_x - 4.0f, row_rc.y + card_h),
+                      11.5f, true, false, m.local_mute ? pal_.text_muted : pal_.text_primary);
+
+            std::string uid = m.user_id;
+            actions_.push_back({ row_rc, [this, uid] {
+                expanded_member_id_ = uid;
+                float nw = width_dip_, nh = height_dip_;
+                compute_bubble_size(nw, nh);
+                position_window(nw, nh);
+                render();
+            }});
+        } else {
+            // Other member — Expanded accordion card with local mute & 0..200% slider
+            brush_->SetColor(argb_to_d2d(pal_.bg_header));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(rrect, 10.0f, 10.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(m.speaking ? pal_.green_border : pal_.border_strong));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(rrect, 10.0f, 10.0f), brush_.Get(), 1.0f);
+
+            HitRect top_rc{ row_rc.x, row_rc.y, row_rc.w, 38.0f };
+            float av_cx = row_rc.x + 20.0f;
+            float av_cy = row_rc.y + 19.0f;
+            draw_avatar(m, av_cx, av_cy, 12.0f);
+
+            float disp_vol = (drag_kind_ == DragKind::MemberVol && drag_user_id_ == m.user_id)
+                             ? drag_value_ : m.local_volume;
+            int pct = static_cast<int>(std::round(disp_vol));
+            std::string pill_txt = m.local_mute ? "MUTE" : (std::to_string(pct) + "%");
+
+            float right_x = row_rc.x + row_rc.w - 8.0f;
+            D2D1_RECT_F pill_rc = D2D1::RectF(right_x - 42.0f, av_cy - 9.0f, right_x, av_cy + 9.0f);
+            brush_->SetColor(argb_to_d2d(m.local_mute ? pal_.red_soft : pal_.accent_soft));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(pill_rc, 5.0f, 5.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(m.local_mute ? pal_.red_border : pal_.accent_border));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(pill_rc, 5.0f, 5.0f), brush_.Get(), 1.0f);
+            draw_text(dc, pill_txt, pill_rc, 9.5f, true, true,
+                      m.local_mute ? pal_.red : pal_.accent_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            right_x -= 48.0f;
+
+            bool is_deaf = (m.self_deaf || m.server_deaf);
+            bool is_mute = (m.self_mute || m.server_mute);
+            if (is_deaf) {
+                d2d_draw_headphones(dc, brush_.Get(), right_x - 7.0f, av_cy, 12.5f, pal_.red, true);
+                right_x -= 18.0f;
+            } else if (is_mute) {
+                d2d_draw_mic(dc, brush_.Get(), right_x - 7.0f, av_cy, 12.5f, pal_.red, true);
+                right_x -= 18.0f;
+            }
+            if (m.streaming) {
+                D2D1_RECT_F live_rc = D2D1::RectF(right_x - 32.0f, av_cy - 8.0f, right_x, av_cy + 8.0f);
+                brush_->SetColor(argb_to_d2d(pal_.green_soft));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(live_rc, 4.0f, 4.0f), brush_.Get());
+                draw_text(dc, "LIVE", live_rc, 8.5f, true, true, pal_.green, DWRITE_TEXT_ALIGNMENT_CENTER);
+                right_x -= 38.0f;
+            }
+
+            draw_text(dc, m.display_name, D2D1::RectF(row_rc.x + 40.0f, row_rc.y, right_x - 4.0f, row_rc.y + 38.0f),
+                      11.5f, true, false, pal_.text_primary);
+
+            actions_.push_back({ top_rc, [this] {
+                expanded_member_id_.clear();
+                float nw = width_dip_, nh = height_dip_;
+                compute_bubble_size(nw, nh);
+                position_window(nw, nh);
+                render();
+            }});
+
+            // Bottom line: Mute/Unmute pill + 0..200% volume slider with 100% center detent
+            HitRect mute_btn{ row_rc.x + 10.0f, row_rc.y + 44.0f, 42.0f, 22.0f };
+            bool mhov = mute_btn.contains(hover_x_, hover_y_);
+            uint32_t mbg = m.local_mute
+                ? (mhov ? pal_.red_dark : pal_.red_soft)
+                : (mhov ? pal_.bg_hover : pal_.bg_elevated);
+            uint32_t mbrd = m.local_mute ? pal_.red_border : pal_.border;
+            brush_->SetColor(argb_to_d2d(mbg));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(mute_btn.x, mute_btn.y, mute_btn.x + mute_btn.w, mute_btn.y + mute_btn.h), 6.0f, 6.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(mbrd));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(mute_btn.x, mute_btn.y, mute_btn.x + mute_btn.w, mute_btn.y + mute_btn.h), 6.0f, 6.0f), brush_.Get(), 1.0f);
+            draw_text(dc, m.local_mute ? "Вкл" : "Мут",
+                      D2D1::RectF(mute_btn.x, mute_btn.y, mute_btn.x + mute_btn.w, mute_btn.y + mute_btn.h),
+                      10.0f, true, false,
+                      m.local_mute ? (mhov ? 0xFFFFFFFF : pal_.red) : pal_.text_primary,
+                      DWRITE_TEXT_ALIGNMENT_CENTER);
+
+            std::string uid = m.user_id;
+            float cur_vol = disp_vol;
+            bool cur_lm = m.local_mute;
+            actions_.push_back({ mute_btn, [this, uid, cur_vol, cur_lm] {
+                hub_.set_member_volume(uid, cur_vol, !cur_lm);
+            }});
+
+            HitRect trk{ row_rc.x + 60.0f, row_rc.y + 44.0f, row_rc.w - 72.0f, 22.0f };
+            draw_slider(dc, trk.x, trk.y, trk.w, trk.h, disp_vol / 200.0f,
+                        m.local_mute ? pal_.text_muted : pal_.accent, 0.0f, true);
+            sliders_.push_back({ DragKind::MemberVol, uid, trk, 0.0f, 200.0f });
+        }
+
+        y += stride;
     }
 
     dc->PopAxisAlignedClip();
 }
 
 void BubbleWindow::render_channels(ID2D1DeviceContext* dc, const DiscordSnapshot& snap, float w, float h, const D2D1::Matrix3x2F& base_mat) {
-    draw_text(dc, "Голосовые каналы", D2D1::RectF(14, 10, w - 110, 32), 13.0f, true, false, pal_.text_primary);
-
-    // Quick Disconnect button in header if in voice
-    if (snap.in_voice) {
-        HitRect disc{ w - 104, 10, 92, 24 };
-        bool hov = disc.contains(hover_x_, hover_y_);
-        brush_->SetColor(argb_to_d2d(hov ? pal_.red : pal_.red_soft));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(disc.x, disc.y, disc.x + disc.w, disc.y + disc.h), 7, 7), brush_.Get());
-        draw_text(dc, "Отключиться", D2D1::RectF(disc.x, disc.y, disc.x + disc.w, disc.y + disc.h),
-                  10.5f, true, false, hov ? 0xFFFFFFFF : pal_.red, DWRITE_TEXT_ALIGNMENT_CENTER);
-        actions_.push_back({ disc, [this] {
-            hub_.disconnect_voice();
-            hide(false);
-        }});
-    }
-
     if (!snap.rpc_connected && !snap.bridge_connected) {
+        // Clean centered state card
+        D2D1_RECT_F card = D2D1::RectF(18.0f, 28.0f, w - 18.0f, h - 28.0f);
+        brush_->SetColor(argb_to_d2d(pal_.bg_card));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(card, 12.0f, 12.0f), brush_.Get());
+        brush_->SetColor(argb_to_d2d(pal_.border));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(card, 12.0f, 12.0f), brush_.Get(), 1.0f);
+
+        float cx = w * 0.5f;
+        float cy = card.top + 64.0f;
+        brush_->SetColor(argb_to_d2d(pal_.accent_soft));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 28.0f, 28.0f), brush_.Get());
+        brush_->SetColor(argb_to_d2d(pal_.accent_border));
+        dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 28.0f, 28.0f), brush_.Get(), 1.0f);
+        d2d_draw_discord_mark(dc, brush_.Get(), cx, cy, 30.0f, pal_.accent, pal_.bg_card);
+
+        draw_text(dc, "Голосовые каналы",
+                  D2D1::RectF(card.left + 16.0f, cy + 38.0f, card.right - 16.0f, cy + 62.0f),
+                  14.0f, true, false, pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
+
         std::string msg = snap.oauth_logged_in
             ? (!snap.error_text.empty() ? ("Discord IPC: " + snap.error_text)
                                         : "Нет подключения к локальному Discord.\nУбедитесь, что Discord запущен и выданы права RPC.")
-            : "Войдите в аккаунт Discord,\nчтобы управлять голосовыми каналами.";
+            : "Войдите в аккаунт Discord,\nчтобы просматривать серверы и каналы.";
         draw_text(dc, msg,
-                  D2D1::RectF(16, 66, w - 16, 146), 11.5f, false, false, pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
-        HitRect setup_btn{ 64, 160, w - 128, 32 };
+                  D2D1::RectF(card.left + 20.0f, cy + 66.0f, card.right - 20.0f, cy + 124.0f),
+                  11.5f, false, false, pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+
+        HitRect setup_btn{ cx - 104.0f, card.bottom - 52.0f, 208.0f, 34.0f };
         bool hov = setup_btn.contains(hover_x_, hover_y_);
-        brush_->SetColor(argb_to_d2d(hov ? pal_.accent : pal_.accent_soft));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(setup_btn.x, setup_btn.y, setup_btn.x + setup_btn.w, setup_btn.y + setup_btn.h), 8, 8), brush_.Get());
-        draw_text(dc, snap.oauth_logged_in ? "Авторизация Discord..." : "Войти через Discord...",
+        brush_->SetColor(argb_to_d2d(hov ? pal_.accent_hover : pal_.accent));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(setup_btn.x, setup_btn.y, setup_btn.x + setup_btn.w, setup_btn.y + setup_btn.h), 8.0f, 8.0f), brush_.Get());
+        draw_text(dc, snap.oauth_logged_in ? "Аккаунт Discord..." : "Войти через Discord",
                   D2D1::RectF(setup_btn.x, setup_btn.y, setup_btn.x + setup_btn.w, setup_btn.y + setup_btn.h),
                   12.0f, true, false, 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
         actions_.push_back({ setup_btn, [this] {
@@ -1176,25 +1744,13 @@ void BubbleWindow::render_channels(ID2D1DeviceContext* dc, const DiscordSnapshot
         return;
     }
 
-    // Two-column Discord layout: Left = ALL servers (favorites pinned top, scrollable), Right = voice channels (server order + live user count)
-    const float top = 42.0f;
-    const float body_h = h - top - 10.0f;
-    const float left_x = 10.0f;
-    const float left_w = 162.0f;
-    const float right_x = left_x + left_w + 8.0f;
-    const float right_w = w - right_x - 10.0f;
-
-    // Subtle divider between server list and channels
-    brush_->SetColor(argb_to_d2d(pal_.border));
-    dc->DrawLine(D2D1::Point2F(right_x - 4.0f, top + 2.0f), D2D1::Point2F(right_x - 4.0f, h - 12.0f), brush_.Get(), 1.0f);
-
     const GuildInfo* active_guild = nullptr;
     for (const auto& g : snap.guilds) {
         if (g.id == snap.selected_guild_id) { active_guild = &g; break; }
     }
     if (!active_guild && !snap.guilds.empty()) active_guild = &snap.guilds.front();
 
-    // Helper: crisp cached 5-point vector star for Favorite toggle (0 per-frame geometry allocations!)
+    // Helper: crisp cached 5-point vector star (zero per-frame geometry allocations)
     auto draw_star = [&](float cx, float cy, float outer_r, bool filled, uint32_t col) {
         if (!star_geo_) return;
         D2D1::Matrix3x2F smat =
@@ -1208,70 +1764,118 @@ void BubbleWindow::render_channels(ID2D1DeviceContext* dc, const DiscordSnapshot
         dc->SetTransform(base_mat);
     };
 
-    // Count favorites to place a subtle separator between favorites and regular servers
+    // 1. Left 56px Server Icon Rail
+    const float rail_x = 6.0f;
+    const float rail_y = 6.0f;
+    const float rail_w = 50.0f;
+    const float rail_h = h - 12.0f;
+    D2D1_RECT_F rail_rc = D2D1::RectF(rail_x, rail_y, rail_x + rail_w, rail_y + rail_h);
+    brush_->SetColor(argb_to_d2d(pal_.bg_rail));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(rail_rc, 12.0f, 12.0f), brush_.Get());
+    brush_->SetColor(argb_to_d2d(pal_.border));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(rail_rc, 12.0f, 12.0f), brush_.Get(), 1.0f);
+
     size_t fav_count = 0;
     for (const auto& g : snap.guilds) {
         if (g.is_favorite) ++fav_count;
     }
     bool has_fav_divider = (fav_count > 0 && fav_count < snap.guilds.size());
 
-    // Left column: Scrollable server list
-    dc->PushAxisAlignedClip(D2D1::RectF(left_x, top, left_x + left_w, h - 10.0f), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    dc->PushAxisAlignedClip(D2D1::RectF(rail_x + 1.0f, rail_y + 4.0f, rail_x + rail_w - 1.0f, rail_y + rail_h - 4.0f),
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     {
-        float g_row_h = 32.0f;
-        float g_content_h = static_cast<float>(snap.guilds.size()) * g_row_h + (has_fav_divider ? 9.0f : 0.0f);
-        max_guild_scroll_y_ = std::max(0.0f, g_content_h - body_h);
+        const float g_row_h = 44.0f;
+        const float inner_top = rail_y + 6.0f;
+        const float inner_h = rail_h - 12.0f;
+        float g_content_h = static_cast<float>(snap.guilds.size()) * g_row_h + (has_fav_divider ? 10.0f : 0.0f);
+        max_guild_scroll_y_ = std::max(0.0f, g_content_h - inner_h);
         guild_scroll_y_ = std::clamp(guild_scroll_y_, 0.0f, max_guild_scroll_y_);
 
-        float gy = top - guild_scroll_y_;
+        const float tile_sz = 36.0f;
+        const float tile_x = rail_x + (rail_w - tile_sz) * 0.5f;
+        float gy = inner_top - guild_scroll_y_;
+
         for (size_t idx = 0; idx < snap.guilds.size(); ++idx) {
             if (has_fav_divider && idx == fav_count) {
                 float dy = gy + 4.0f;
-                if (dy >= top && dy <= h - 10.0f) {
+                if (dy >= rail_y && dy <= rail_y + rail_h) {
+                    float cx = rail_x + rail_w * 0.5f;
                     brush_->SetColor(argb_to_d2d(pal_.border_strong));
-                    dc->DrawLine(D2D1::Point2F(left_x + 6.0f, dy), D2D1::Point2F(left_x + left_w - 8.0f, dy), brush_.Get(), 1.0f);
+                    dc->DrawLine(D2D1::Point2F(cx - 12.0f, dy), D2D1::Point2F(cx + 12.0f, dy), brush_.Get(), 1.5f);
                 }
-                gy += 9.0f;
+                gy += 10.0f;
             }
             const auto& g = snap.guilds[idx];
-            if (gy + g_row_h < top - 4.0f || gy > h) { gy += g_row_h; continue; }
+            if (gy + g_row_h < rail_y - 4.0f || gy > rail_y + rail_h + 4.0f) {
+                gy += g_row_h;
+                continue;
+            }
 
             bool selected = (active_guild && g.id == active_guild->id);
             bool in_this_guild = (snap.in_voice && snap.guild_id == g.id);
-            HitRect gr{ left_x, gy + 1.5f, left_w - 2.0f, g_row_h - 3.0f };
-            HitRect star_rc{ gr.x + gr.w - 24.0f, gr.y + 2.0f, 22.0f, gr.h - 4.0f };
-            bool hov = gr.contains(hover_x_, hover_y_);
-            bool star_hov = star_rc.contains(hover_x_, hover_y_);
+            HitRect tile_rc{ tile_x, gy + 4.0f, tile_sz, tile_sz };
+            bool hov = tile_rc.contains(hover_x_, hover_y_);
 
-            brush_->SetColor(argb_to_d2d(selected ? pal_.accent : (hov ? pal_.bg_hover : pal_.bg_elevated)));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(gr.x, gr.y, gr.x + gr.w, gr.y + gr.h), 7, 7), brush_.Get());
-
-            if (in_this_guild) {
-                brush_->SetColor(argb_to_d2d(selected ? 0xFFFFFFFF : pal_.green));
-                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(gr.x + 8.0f, gr.y + gr.h * 0.5f), 3.0f, 3.0f), brush_.Get());
+            // Left edge active pill indicator
+            if (selected) {
+                brush_->SetColor(argb_to_d2d(0xFFFFFFFF));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(rail_x + 1.5f, tile_rc.y + 8.0f, rail_x + 4.5f, tile_rc.y + 28.0f), 1.5f, 1.5f), brush_.Get());
+            } else if (hov) {
+                brush_->SetColor(argb_to_d2d(0xAAFFFFFF));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(rail_x + 1.5f, tile_rc.y + 13.0f, rail_x + 4.5f, tile_rc.y + 23.0f), 1.5f, 1.5f), brush_.Get());
             }
 
-            float tx = gr.x + (in_this_guild ? 16.0f : 8.0f);
-            bool show_star = g.is_favorite || hov;
-            float right_pad = show_star ? 25.0f : 6.0f;
-            draw_text(dc, g.name, D2D1::RectF(tx, gr.y, gr.x + gr.w - right_pad, gr.y + gr.h),
-                      11.0f, selected, false, selected ? 0xFFFFFFFF : pal_.text_primary);
+            float rad = (selected || hov) ? 11.0f : 18.0f;
+            D2D1_ROUNDED_RECT trr = D2D1::RoundedRect(
+                D2D1::RectF(tile_rc.x, tile_rc.y, tile_rc.x + tile_rc.w, tile_rc.y + tile_rc.h), rad, rad);
 
-            if (show_star) {
-                if (star_hov) {
-                    brush_->SetColor(argb_to_d2d(0x28FFFFFF));
-                    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(star_rc.x, star_rc.y, star_rc.x + star_rc.w, star_rc.y + star_rc.h), 5, 5), brush_.Get());
+            auto icon_bmp = !g.icon_url.empty() ? hub_.avatars().get_or_fetch(g.icon_url) : nullptr;
+            bool drew_icon = false;
+            if (icon_bmp) {
+                if (CachedD2DBitmap* cached = get_or_upload_bitmap(dc, icon_bmp->cache_key, icon_bmp->bgra.data(), icon_bmp->width, icon_bmp->height)) {
+                    if (cached->brush) {
+                        float sx = tile_sz / static_cast<float>(icon_bmp->width);
+                        float sy = tile_sz / static_cast<float>(icon_bmp->height);
+                        cached->brush->SetTransform(
+                            D2D1::Matrix3x2F::Scale(sx, sy) *
+                            D2D1::Matrix3x2F::Translation(tile_rc.x, tile_rc.y));
+                        dc->FillRoundedRectangle(trr, cached->brush.Get());
+                        drew_icon = true;
+                    }
                 }
-                uint32_t scol = g.is_favorite ? pal_.amber : (selected ? 0xCCFFFFFF : pal_.text_secondary);
-                draw_star(star_rc.x + star_rc.w * 0.5f, star_rc.y + star_rc.h * 0.5f, 5.8f, g.is_favorite, scol);
+            }
+            if (!drew_icon) {
+                brush_->SetColor(argb_to_d2d(selected ? pal_.accent : (hov ? pal_.bg_hover : pal_.bg_elevated)));
+                dc->FillRoundedRectangle(trr, brush_.Get());
+                std::string mono_str = make_guild_monogram(g.name);
+                draw_text(dc, mono_str,
+                          D2D1::RectF(tile_rc.x, tile_rc.y, tile_rc.x + tile_rc.w, tile_rc.y + tile_rc.h),
+                          12.0f, true, false, selected ? 0xFFFFFFFF : pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+
+            // Tiny gold star badge at top-right if favorite
+            if (g.is_favorite) {
+                float sx = tile_rc.x + tile_rc.w - 2.0f;
+                float sy = tile_rc.y + 2.5f;
+                brush_->SetColor(argb_to_d2d(pal_.bg_rail));
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sx, sy), 5.6f, 5.6f), brush_.Get());
+                draw_star(sx, sy, 4.3f, true, pal_.amber);
+            }
+
+            // Small green in-voice dot at bottom-right
+            if (in_this_guild) {
+                float vx = tile_rc.x + tile_rc.w - 2.5f;
+                float vy = tile_rc.y + tile_rc.h - 2.5f;
+                brush_->SetColor(argb_to_d2d(pal_.bg_rail));
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(vx, vy), 5.5f, 5.5f), brush_.Get());
+                brush_->SetColor(argb_to_d2d(pal_.green));
+                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(vx, vy), 4.0f, 4.0f), brush_.Get());
             }
 
             std::string gid = g.id;
-            // Register star hitbox BEFORE row hitbox so clicking star toggles favorite cleanly!
-            actions_.push_back({ star_rc, [this, gid] {
-                hub_.toggle_favorite_guild(gid);
-            }});
-            actions_.push_back({ gr, [this, gid] {
+            actions_.push_back({ tile_rc, [this, gid] {
                 scroll_y_ = 0.0f;
                 hub_.request_guild_channels(gid);
             }});
@@ -1280,76 +1884,222 @@ void BubbleWindow::render_channels(ID2D1DeviceContext* dc, const DiscordSnapshot
     }
     dc->PopAxisAlignedClip();
 
-    // Right column: Scrollable voice channels list
-    dc->PushAxisAlignedClip(D2D1::RectF(right_x, top, right_x + right_w, h - 10.0f), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    // 2. Right Wide Channel Panel
+    const float panel_x = 64.0f;
+    const float panel_w = w - 74.0f;
+
+    // Server Header (y = 10, h = 32)
+    float right_limit = panel_x + panel_w;
+    if (snap.in_voice) {
+        HitRect disc{ panel_x + panel_w - 58.0f, 14.0f, 58.0f, 24.0f };
+        bool hov = disc.contains(hover_x_, hover_y_);
+        brush_->SetColor(argb_to_d2d(hov ? pal_.red_dark : pal_.red_soft));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(disc.x, disc.y, disc.x + disc.w, disc.y + disc.h), 7.0f, 7.0f), brush_.Get());
+        brush_->SetColor(argb_to_d2d(pal_.red_border));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(disc.x, disc.y, disc.x + disc.w, disc.y + disc.h), 7.0f, 7.0f), brush_.Get(), 1.0f);
+        draw_text(dc, "Выйти", D2D1::RectF(disc.x, disc.y, disc.x + disc.w, disc.y + disc.h),
+                  10.5f, true, false, hov ? 0xFFFFFFFF : pal_.red, DWRITE_TEXT_ALIGNMENT_CENTER);
+        actions_.push_back({ disc, [this] {
+            hub_.disconnect_voice();
+            hide(false);
+        }});
+        right_limit = disc.x - 6.0f;
+    }
+
+    if (active_guild) {
+        float star_sz = 24.0f;
+        float max_name_w = std::max(40.0f, (right_limit - panel_x) - star_sz - 4.0f);
+        float measured_w = measure_text_width(active_guild->name, 13.0f, true, false);
+        float name_w = std::min(max_name_w, measured_w + 4.0f);
+
+        draw_text(dc, active_guild->name, D2D1::RectF(panel_x, 10.0f, panel_x + name_w, 42.0f),
+                  13.0f, true, false, pal_.text_primary);
+
+        HitRect star_btn{ panel_x + name_w + 2.0f, 14.0f, star_sz, star_sz };
+        bool shov = star_btn.contains(hover_x_, hover_y_);
+        if (shov) {
+            brush_->SetColor(argb_to_d2d(pal_.bg_hover));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(star_btn.x, star_btn.y, star_btn.x + star_btn.w, star_btn.y + star_btn.h), 6.0f, 6.0f), brush_.Get());
+        }
+        uint32_t scol = active_guild->is_favorite ? pal_.amber : (shov ? pal_.text_primary : pal_.text_muted);
+        draw_star(star_btn.x + star_btn.w * 0.5f, star_btn.y + star_btn.h * 0.5f, 6.2f, active_guild->is_favorite, scol);
+
+        std::string fav_gid = active_guild->id;
+        actions_.push_back({ star_btn, [this, fav_gid] {
+            hub_.toggle_favorite_guild(fav_gid);
+        }});
+    } else {
+        draw_text(dc, "Голосовые каналы", D2D1::RectF(panel_x, 10.0f, right_limit, 42.0f),
+                  13.0f, true, false, pal_.text_primary);
+    }
+
+    // Header bottom divider
+    brush_->SetColor(argb_to_d2d(pal_.border));
+    dc->DrawLine(D2D1::Point2F(panel_x, 43.0f), D2D1::Point2F(panel_x + panel_w, 43.0f), brush_.Get(), 1.0f);
+
+    // Scrollable Rich Channel Cards
+    const float list_top = 48.0f;
+    const float list_bot = h - 10.0f;
+    const float list_h = list_bot - list_top;
+    dc->PushAxisAlignedClip(D2D1::RectF(panel_x - 2.0f, list_top, panel_x + panel_w + 2.0f, list_bot),
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     if (!active_guild) {
-        draw_text(dc, "Нет доступных серверов", D2D1::RectF(right_x + 4, top + 20, right_x + right_w - 4, top + 52),
+        draw_text(dc, "Нет доступных серверов",
+                  D2D1::RectF(panel_x + 4.0f, list_top + 20.0f, panel_x + panel_w - 4.0f, list_top + 52.0f),
                   11.5f, false, false, pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
         max_scroll_y_ = 0.0f;
     } else if (!active_guild->channels_loaded && active_guild->voice_channels.empty()) {
-        draw_text(dc, "Загрузка каналов...", D2D1::RectF(right_x + 4, top + 20, right_x + right_w - 4, top + 52),
+        draw_text(dc, "Загрузка каналов...",
+                  D2D1::RectF(panel_x + 4.0f, list_top + 20.0f, panel_x + panel_w - 4.0f, list_top + 52.0f),
                   11.5f, false, false, pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
         max_scroll_y_ = 0.0f;
     } else if (active_guild->voice_channels.empty()) {
-        draw_text(dc, "Нет голосовых каналов", D2D1::RectF(right_x + 4, top + 20, right_x + right_w - 4, top + 52),
+        draw_text(dc, "Нет голосовых каналов",
+                  D2D1::RectF(panel_x + 4.0f, list_top + 20.0f, panel_x + panel_w - 4.0f, list_top + 52.0f),
                   11.5f, false, false, pal_.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
         max_scroll_y_ = 0.0f;
     } else {
-        float row_h = 34.0f;
-        float content_h = static_cast<float>(active_guild->voice_channels.size()) * row_h;
-        max_scroll_y_ = std::max(0.0f, content_h - body_h);
+        float content_h = 0.0f;
+        for (const auto& ch : active_guild->voice_channels) {
+            bool current = (snap.in_voice && snap.channel_id == ch.id);
+            float card_h = current ? (!snap.members.empty() ? 62.0f : 40.0f) : 38.0f;
+            content_h += card_h + 6.0f;
+        }
+        max_scroll_y_ = std::max(0.0f, content_h - list_h);
         scroll_y_ = std::clamp(scroll_y_, 0.0f, max_scroll_y_);
 
-        float y = top - scroll_y_;
+        float y = list_top - scroll_y_;
         for (const auto& ch : active_guild->voice_channels) {
-            if (y + row_h < top - 4.0f || y > h) {
-                y += row_h;
+            bool current = (snap.in_voice && snap.channel_id == ch.id);
+            bool show_members_strip = current && !snap.members.empty();
+            float card_h = current ? (show_members_strip ? 62.0f : 40.0f) : 38.0f;
+            float stride = card_h + 6.0f;
+            if (y + stride < list_top - 4.0f || y > list_bot + 4.0f) {
+                y += stride;
                 continue;
             }
-            bool current = (snap.in_voice && snap.channel_id == ch.id);
-            HitRect rc{ right_x, y + 1.5f, right_w - 2.0f, row_h - 3.0f };
+
+            HitRect rc{ panel_x, y, panel_w, card_h };
             bool hov = rc.contains(hover_x_, hover_y_);
-            brush_->SetColor(argb_to_d2d(current ? pal_.green_soft : (hov ? pal_.bg_hover : pal_.bg_elevated)));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rc.x, rc.y, rc.x + rc.w, rc.y + rc.h), 7, 7), brush_.Get());
+            D2D1_RECT_F rrect = D2D1::RectF(rc.x, rc.y, rc.x + rc.w, rc.y + rc.h);
 
             if (current) {
-                brush_->SetColor(argb_to_d2d(pal_.green));
-                dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rc.x + 2, rc.y + 6, rc.x + 5, rc.y + rc.h - 6), 1.5f, 1.5f), brush_.Get());
-            }
+                brush_->SetColor(argb_to_d2d(with_alpha(pal_.green, hov ? 0x2A : 0x1F)));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(rrect, 10.0f, 10.0f), brush_.Get());
+                brush_->SetColor(argb_to_d2d(pal_.green_border));
+                dc->DrawRoundedRectangle(D2D1::RoundedRect(rrect, 10.0f, 10.0f), brush_.Get(), 1.0f);
 
-            // Live participant count pill badge (always shown: active green, full amber/red, or subtle 0)
-            std::string cnt = std::to_string(ch.user_count);
-            if (ch.user_limit > 0) cnt += "/" + std::to_string(ch.user_limit);
-            float badge_w = (ch.user_limit > 0 || ch.user_count >= 10) ? 44.0f : 32.0f;
-            D2D1_RECT_F badge_rc = D2D1::RectF(rc.x + rc.w - badge_w - 6.0f, rc.y + 5.5f, rc.x + rc.w - 6.0f, rc.y + rc.h - 5.5f);
+                float line1_cy = show_members_strip ? (rc.y + 17.0f) : (rc.y + card_h * 0.5f);
+                d2d_draw_speaker_sm(dc, brush_.Get(), rc.x + 16.0f, line1_cy, 13.0f, pal_.green);
 
-            bool is_full = (ch.user_limit > 0 && ch.user_count >= ch.user_limit);
-            bool has_users = (ch.user_count > 0);
-            uint32_t badge_bg  = is_full ? pal_.amber_soft : (has_users ? pal_.green_soft : 0x16FFFFFF);
-            uint32_t badge_txt = is_full ? pal_.amber      : (has_users ? pal_.green      : pal_.text_muted);
+                int online_cnt = std::max<int>(ch.user_count, static_cast<int>(snap.members.size()));
+                std::string online_lbl = std::to_string(online_cnt) + " онлайн";
+                draw_text(dc, online_lbl, D2D1::RectF(rc.x + rc.w - 76.0f, line1_cy - 10.0f, rc.x + rc.w - 10.0f, line1_cy + 10.0f),
+                          10.0f, true, true, pal_.green, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-            brush_->SetColor(argb_to_d2d(badge_bg));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(badge_rc, 5.5f, 5.5f), brush_.Get());
-            if (has_users) {
-                // Crisp active-presence dot inside the pill
-                brush_->SetColor(argb_to_d2d(badge_txt));
-                dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(badge_rc.left + 7.0f, (badge_rc.top + badge_rc.bottom) * 0.5f), 2.4f, 2.4f), brush_.Get());
-                draw_text(dc, cnt, D2D1::RectF(badge_rc.left + 11.0f, badge_rc.top, badge_rc.right - 3.0f, badge_rc.bottom),
-                          9.8f, true, true, badge_txt, DWRITE_TEXT_ALIGNMENT_CENTER);
+                draw_text(dc, ch.name, D2D1::RectF(rc.x + 28.0f, line1_cy - 10.0f, rc.x + rc.w - 80.0f, line1_cy + 10.0f),
+                          11.5f, true, false, pal_.green);
+
+                if (show_members_strip) {
+                    const float av_r = 8.5f;
+                    const float av_cy = rc.y + 44.0f;
+                    size_t shown = std::min<size_t>(snap.members.size(), 5);
+                    float av_cx = rc.x + 19.0f;
+                    for (size_t mi = 0; mi < shown; ++mi) {
+                        const auto& mem = snap.members[mi];
+                        // Dark separation ring
+                        brush_->SetColor(argb_to_d2d(pal_.bg_surface));
+                        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(av_cx, av_cy), av_r + 1.5f, av_r + 1.5f), brush_.Get());
+
+                        auto av_bmp = hub_.avatars().get_or_fetch(mem.avatar_url);
+                        bool drew = false;
+                        if (av_bmp) {
+                            if (CachedD2DBitmap* cached = get_or_upload_bitmap(dc, av_bmp->cache_key, av_bmp->bgra.data(), av_bmp->width, av_bmp->height)) {
+                                if (cached->brush) {
+                                    float sx = (av_r * 2.0f) / static_cast<float>(av_bmp->width);
+                                    float sy = (av_r * 2.0f) / static_cast<float>(av_bmp->height);
+                                    cached->brush->SetTransform(
+                                        D2D1::Matrix3x2F::Scale(sx, sy) *
+                                        D2D1::Matrix3x2F::Translation(av_cx - av_r, av_cy - av_r));
+                                    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(av_cx, av_cy), av_r, av_r), cached->brush.Get());
+                                    drew = true;
+                                }
+                            }
+                        }
+                        if (!drew) {
+                            brush_->SetColor(argb_to_d2d(pal_.accent));
+                            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(av_cx, av_cy), av_r, av_r), brush_.Get());
+                            std::string ini = utf8_first_char(mem.display_name);
+                            draw_text(dc, ini, D2D1::RectF(av_cx - av_r, av_cy - av_r, av_cx + av_r, av_cy + av_r),
+                                      8.5f, true, false, 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        }
+                        if (mem.speaking) {
+                            brush_->SetColor(argb_to_d2d(pal_.green));
+                            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(av_cx, av_cy), av_r + 0.8f, av_r + 0.8f), brush_.Get(), 1.4f);
+                        }
+                        av_cx += 14.0f;
+                    }
+                    std::string sub_lbl = (snap.members.size() > 5)
+                        ? ("+" + std::to_string(snap.members.size() - 5) + " · Вы здесь")
+                        : "Вы здесь";
+                    draw_text(dc, sub_lbl, D2D1::RectF(av_cx + 4.0f, av_cy - 9.0f, rc.x + rc.w - 10.0f, av_cy + 9.0f),
+                              10.0f, false, false, pal_.text_muted);
+                }
             } else {
-                draw_text(dc, cnt, badge_rc, 9.8f, false, true, badge_txt, DWRITE_TEXT_ALIGNMENT_CENTER);
-            }
+                brush_->SetColor(argb_to_d2d(hov ? pal_.bg_hover : pal_.bg_card));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(rrect, 10.0f, 10.0f), brush_.Get());
+                brush_->SetColor(argb_to_d2d(hov ? pal_.border_strong : pal_.border));
+                dc->DrawRoundedRectangle(D2D1::RoundedRect(rrect, 10.0f, 10.0f), brush_.Get(), 1.0f);
 
-            draw_text(dc, ch.name, D2D1::RectF(rc.x + 11.0f, rc.y, badge_rc.left - 6.0f, rc.y + rc.h),
-                      11.5f, current, false, current ? pal_.green : pal_.text_primary);
+                float cy = rc.y + card_h * 0.5f;
+                d2d_draw_speaker_sm(dc, brush_.Get(), rc.x + 16.0f, cy, 13.0f, pal_.text_secondary);
+
+                bool is_full = (ch.user_limit > 0 && ch.user_count >= ch.user_limit);
+                bool has_users = (ch.user_count > 0);
+                float badge_left = rc.x + rc.w - 10.0f;
+
+                if (is_full) {
+                    std::string cnt = std::to_string(ch.user_count) + "/" + std::to_string(ch.user_limit) + " FULL";
+                    float bw = 66.0f;
+                    D2D1_RECT_F brc = D2D1::RectF(rc.x + rc.w - bw - 8.0f, cy - 10.0f, rc.x + rc.w - 8.0f, cy + 10.0f);
+                    brush_->SetColor(argb_to_d2d(pal_.amber_soft));
+                    dc->FillRoundedRectangle(D2D1::RoundedRect(brc, 6.0f, 6.0f), brush_.Get());
+                    draw_text(dc, cnt, brc, 9.2f, true, true, pal_.amber, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    badge_left = brc.left - 6.0f;
+                } else if (has_users) {
+                    std::string cnt = std::to_string(ch.user_count);
+                    if (ch.user_limit > 0) cnt += "/" + std::to_string(ch.user_limit);
+                    float bw = (ch.user_limit > 0 || ch.user_count >= 10) ? 46.0f : 34.0f;
+                    D2D1_RECT_F brc = D2D1::RectF(rc.x + rc.w - bw - 8.0f, cy - 10.0f, rc.x + rc.w - 8.0f, cy + 10.0f);
+                    brush_->SetColor(argb_to_d2d(pal_.green_soft));
+                    dc->FillRoundedRectangle(D2D1::RoundedRect(brc, 6.0f, 6.0f), brush_.Get());
+                    brush_->SetColor(argb_to_d2d(pal_.green));
+                    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(brc.left + 8.0f, cy), 2.4f, 2.4f), brush_.Get());
+                    draw_text(dc, cnt, D2D1::RectF(brc.left + 12.0f, brc.top, brc.right - 3.0f, brc.bottom),
+                              9.8f, true, true, pal_.green, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    badge_left = brc.left - 6.0f;
+                } else {
+                    std::string cnt = (ch.user_limit > 0) ? ("0/" + std::to_string(ch.user_limit)) : "0";
+                    float bw = (ch.user_limit > 0) ? 36.0f : 22.0f;
+                    D2D1_RECT_F brc = D2D1::RectF(rc.x + rc.w - bw - 8.0f, cy - 10.0f, rc.x + rc.w - 8.0f, cy + 10.0f);
+                    draw_text(dc, cnt, brc, 9.8f, false, true, pal_.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    badge_left = brc.left - 6.0f;
+                }
+
+                draw_text(dc, ch.name, D2D1::RectF(rc.x + 28.0f, rc.y, badge_left, rc.y + card_h),
+                          11.5f, false, false, pal_.text_primary);
+            }
 
             std::string cid = ch.id;
             actions_.push_back({ rc, [this, cid, current] {
                 if (!current) hub_.select_voice_channel(cid);
                 hide(false);
             }});
-            y += row_h;
+            y += stride;
         }
     }
 
@@ -1357,128 +2107,35 @@ void BubbleWindow::render_channels(ID2D1DeviceContext* dc, const DiscordSnapshot
 }
 
 void BubbleWindow::render_screenshare(ID2D1DeviceContext* dc, const DiscordSnapshot& snap, float w, float h) {
-    draw_text(dc, "Демонстрация", D2D1::RectF(14, 10, 148, 32), 13.0f, true, false, pal_.text_primary);
+    // Header (y = 10, h = 26)
+    draw_text(dc, "Стрим экрана", D2D1::RectF(14.0f, 10.0f, 118.0f, 36.0f), 13.0f, true, false, pal_.text_primary);
 
-    // Active transport mode badge (clickable on vanilla Discord to toggle 1-click F19 setup)
     std::string kb_lbl = UiaScreenShare::format_keybind(snap.stream_keybind_vk, snap.stream_keybind_mods);
-    std::string mode_lbl = snap.bridge_connected ? "BRIDGE"
-                         : (snap.stream_keybind_enabled ? ("HOTKEY " + kb_lbl) : "DISCORD UI");
-    uint32_t mode_col = snap.bridge_connected ? pal_.green
-                      : (snap.stream_keybind_enabled ? pal_.accent : pal_.amber);
-    HitRect mode_rc{ w - 166, 10, 92, 22 };
-    bool mhov = !snap.bridge_connected && mode_rc.contains(hover_x_, hover_y_);
-    brush_->SetColor(argb_to_d2d(with_alpha(mode_col, mhov ? 0x48 : 0x2C)));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(mode_rc.x, mode_rc.y, mode_rc.x + mode_rc.w, mode_rc.y + mode_rc.h), 6, 6), brush_.Get());
-    draw_text(dc, mode_lbl, D2D1::RectF(mode_rc.x, mode_rc.y, mode_rc.x + mode_rc.w, mode_rc.y + mode_rc.h),
-              9.5f, true, true, mode_col, DWRITE_TEXT_ALIGNMENT_CENTER);
-    if (!snap.bridge_connected) {
-        actions_.push_back({ mode_rc, [this] {
-            ss_show_keybind_setup_ = !ss_show_keybind_setup_;
-            float nw = width_dip_, nh = height_dip_;
-            compute_bubble_size(nw, nh);
-            position_window(nw, nh);
-            render();
-        }});
-    }
-
-    // Refresh button
-    HitRect ref{ w - 68, 10, 56, 22 };
-    bool rhov = ref.contains(hover_x_, hover_y_);
-    brush_->SetColor(argb_to_d2d(rhov ? pal_.bg_hover : pal_.bg_elevated));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(ref.x, ref.y, ref.x + ref.w, ref.y + ref.h), 6, 6), brush_.Get());
-    draw_text(dc, "Обнов.", D2D1::RectF(ref.x, ref.y, ref.x + ref.w, ref.y + ref.h),
-              10.0f, false, false, pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
-    actions_.push_back({ ref, [this] {
-        refresh_capture_sources();
-        render();
-    }});
-
-    float top = 40.0f;
-
-    // Active stream banner (1-click stop)
     if (snap.streaming) {
-        HitRect stop_rc{ 12, top, w - 24, 34 };
-        bool shov = stop_rc.contains(hover_x_, hover_y_);
-        brush_->SetColor(argb_to_d2d(shov ? pal_.red : pal_.red_soft));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(stop_rc.x, stop_rc.y, stop_rc.x + stop_rc.w, stop_rc.y + stop_rc.h), 8, 8), brush_.Get());
-        draw_text(dc, "● Остановить текущую демонстрацию",
-                  D2D1::RectF(stop_rc.x + 10, stop_rc.y, stop_rc.x + stop_rc.w - 10, stop_rc.y + stop_rc.h),
-                  12.0f, true, false, shov ? 0xFFFFFFFF : pal_.red, DWRITE_TEXT_ALIGNMENT_CENTER);
-        bool immediate_hide = !snap.bridge_connected;
-        actions_.push_back({ stop_rc, [this, immediate_hide] {
-            hide(immediate_hide);
-            hub_.stop_screen_share();
-        }});
-        top += 42.0f;
-    }
-
-    // Top 1-Click Quick Action Strip (adapts to Bridge / Keybind / Vanilla Discord)
-    {
-        if (snap.bridge_connected) {
-            std::string qlbl = snap.last_stream_source_title.empty()
-                ? "⚡ Быстрый старт: Экран 1"
-                : ("⚡ Повторить: " + snap.last_stream_source_title);
-            HitRect qbtn{ 12, top, w - 24, 32 };
-            bool qhov = qbtn.contains(hover_x_, hover_y_);
-            brush_->SetColor(argb_to_d2d(qhov ? pal_.accent : pal_.accent_soft));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(qbtn.x, qbtn.y, qbtn.x + qbtn.w, qbtn.y + qbtn.h), 8, 8), brush_.Get());
-            draw_text(dc, qlbl, D2D1::RectF(qbtn.x + 10, qbtn.y, qbtn.x + qbtn.w - 10, qbtn.y + qbtn.h),
-                      11.5f, true, false, 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
-            actions_.push_back({ qbtn, [this] {
-                hide(false);
-                hub_.quick_toggle_screen_share();
-            }});
-        } else if (snap.stream_keybind_enabled) {
-            float left_w = (w - 30.0f) * 0.62f;
-            float right_w = (w - 30.0f) - left_w;
-            HitRect qbtn{ 12, top, left_w, 32 };
-            HitRect pbtn{ 18 + left_w, top, right_w, 32 };
-            bool qhov = qbtn.contains(hover_x_, hover_y_);
-            bool phov = pbtn.contains(hover_x_, hover_y_);
-
-            brush_->SetColor(argb_to_d2d(qhov ? pal_.accent : pal_.accent_soft));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(qbtn.x, qbtn.y, qbtn.x + qbtn.w, qbtn.y + qbtn.h), 8, 8), brush_.Get());
-            draw_text(dc, "⚡ Стримить игру (" + kb_lbl + ")",
-                      D2D1::RectF(qbtn.x + 6, qbtn.y, qbtn.x + qbtn.w - 6, qbtn.y + qbtn.h),
-                      11.0f, true, false, 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
-            actions_.push_back({ qbtn, [this] {
-                hide(true);
-                hub_.quick_toggle_screen_share();
-            }});
-
-            brush_->SetColor(argb_to_d2d(phov ? pal_.bg_hover : pal_.bg_elevated));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(pbtn.x, pbtn.y, pbtn.x + pbtn.w, pbtn.y + pbtn.h), 8, 8), brush_.Get());
-            draw_text(dc, "Пикер Discord",
-                      D2D1::RectF(pbtn.x + 4, pbtn.y, pbtn.x + pbtn.w - 4, pbtn.y + pbtn.h),
-                      10.5f, false, false, pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
-            actions_.push_back({ pbtn, [this] {
-                hide(true);
-                hub_.open_discord_stream_picker();
-            }});
-        } else {
-            float left_w = (w - 30.0f) * 0.64f;
-            float right_w = (w - 30.0f) - left_w;
-            HitRect pbtn{ 12, top, left_w, 32 };
-            HitRect kbtn{ 18 + left_w, top, right_w, 32 };
-            bool phov = pbtn.contains(hover_x_, hover_y_);
-            bool khov = kbtn.contains(hover_x_, hover_y_);
-
-            brush_->SetColor(argb_to_d2d(phov ? pal_.accent : pal_.accent_soft));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(pbtn.x, pbtn.y, pbtn.x + pbtn.w, pbtn.y + pbtn.h), 8, 8), brush_.Get());
-            draw_text(dc, "⚡ Выбор экрана Discord",
-                      D2D1::RectF(pbtn.x + 6, pbtn.y, pbtn.x + pbtn.w - 6, pbtn.y + pbtn.h),
-                      11.0f, true, false, 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
-            actions_.push_back({ pbtn, [this] {
-                hide(true);
-                hub_.open_discord_stream_picker();
-            }});
-
-            brush_->SetColor(argb_to_d2d(ss_show_keybind_setup_ ? pal_.amber_soft : (khov ? pal_.bg_hover : pal_.bg_elevated)));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(kbtn.x, kbtn.y, kbtn.x + kbtn.w, kbtn.y + kbtn.h), 8, 8), brush_.Get());
-            draw_text(dc, "1-клик (" + kb_lbl + ")",
-                      D2D1::RectF(kbtn.x + 4, kbtn.y, kbtn.x + kbtn.w - 4, kbtn.y + kbtn.h),
-                      10.5f, true, false, ss_show_keybind_setup_ ? pal_.amber : pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
-            actions_.push_back({ kbtn, [this] {
+        D2D1_RECT_F live_rc = D2D1::RectF(116.0f, 14.0f, 158.0f, 32.0f);
+        brush_->SetColor(argb_to_d2d(pal_.green_soft));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(live_rc, 5.0f, 5.0f), brush_.Get());
+        brush_->SetColor(argb_to_d2d(pal_.green_border));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(live_rc, 5.0f, 5.0f), brush_.Get(), 1.0f);
+        draw_text(dc, "LIVE", live_rc, 9.0f, true, true, pal_.green, DWRITE_TEXT_ALIGNMENT_CENTER);
+    } else {
+        std::string mode_lbl = snap.bridge_connected ? "BRIDGE"
+                             : (snap.stream_keybind_enabled ? ("HOTKEY " + kb_lbl) : "UI");
+        uint32_t mode_col = snap.bridge_connected ? pal_.green
+                          : (snap.stream_keybind_enabled ? pal_.accent_text : pal_.amber);
+        float pill_w = snap.stream_keybind_enabled ? 88.0f : (snap.bridge_connected ? 56.0f : 36.0f);
+        HitRect mode_rc{ 116.0f, 13.0f, pill_w, 20.0f };
+        bool mhov = !snap.bridge_connected && mode_rc.contains(hover_x_, hover_y_);
+        brush_->SetColor(argb_to_d2d(with_alpha(mode_col, mhov ? 0x42 : 0x26)));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(mode_rc.x, mode_rc.y, mode_rc.x + mode_rc.w, mode_rc.y + mode_rc.h), 6.0f, 6.0f), brush_.Get());
+        brush_->SetColor(argb_to_d2d(with_alpha(mode_col, 0x55)));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(mode_rc.x, mode_rc.y, mode_rc.x + mode_rc.w, mode_rc.y + mode_rc.h), 6.0f, 6.0f), brush_.Get(), 1.0f);
+        draw_text(dc, mode_lbl, D2D1::RectF(mode_rc.x, mode_rc.y, mode_rc.x + mode_rc.w, mode_rc.y + mode_rc.h),
+                  9.0f, true, true, mode_col, DWRITE_TEXT_ALIGNMENT_CENTER);
+        if (!snap.bridge_connected) {
+            actions_.push_back({ mode_rc, [this] {
                 ss_show_keybind_setup_ = !ss_show_keybind_setup_;
                 float nw = width_dip_, nh = height_dip_;
                 compute_bubble_size(nw, nh);
@@ -1486,26 +2143,121 @@ void BubbleWindow::render_screenshare(ID2D1DeviceContext* dc, const DiscordSnaps
                 render();
             }});
         }
-        top += 40.0f;
     }
 
-    // Inline 5-second F19 Keybind Setup Drawer (for 0-focus 1-click Go Live on vanilla Discord!)
+    // Header right action: Stop when streaming, Quick when idle
+    bool immediate_hide = !snap.bridge_connected;
+    if (snap.streaming) {
+        HitRect stop_rc{ w - 68.0f, 11.0f, 56.0f, 24.0f };
+        bool shov = stop_rc.contains(hover_x_, hover_y_);
+        brush_->SetColor(argb_to_d2d(shov ? pal_.red_dark : pal_.red_soft));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(stop_rc.x, stop_rc.y, stop_rc.x + stop_rc.w, stop_rc.y + stop_rc.h), 7.0f, 7.0f), brush_.Get());
+        brush_->SetColor(argb_to_d2d(pal_.red_border));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(stop_rc.x, stop_rc.y, stop_rc.x + stop_rc.w, stop_rc.y + stop_rc.h), 7.0f, 7.0f), brush_.Get(), 1.0f);
+        draw_text(dc, "Стоп", D2D1::RectF(stop_rc.x, stop_rc.y, stop_rc.x + stop_rc.w, stop_rc.y + stop_rc.h),
+                  10.5f, true, false, shov ? 0xFFFFFFFF : pal_.red, DWRITE_TEXT_ALIGNMENT_CENTER);
+        actions_.push_back({ stop_rc, [this, immediate_hide] {
+            hide(immediate_hide);
+            hub_.stop_screen_share();
+        }});
+    } else {
+        HitRect qbtn{ w - 86.0f, 11.0f, 74.0f, 24.0f };
+        bool qhov = qbtn.contains(hover_x_, hover_y_);
+        brush_->SetColor(argb_to_d2d(qhov ? pal_.accent : pal_.accent_soft));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(qbtn.x, qbtn.y, qbtn.x + qbtn.w, qbtn.y + qbtn.h), 7.0f, 7.0f), brush_.Get());
+        brush_->SetColor(argb_to_d2d(pal_.accent_border));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(qbtn.x, qbtn.y, qbtn.x + qbtn.w, qbtn.y + qbtn.h), 7.0f, 7.0f), brush_.Get(), 1.0f);
+        draw_text(dc, "⚡ Быстро", D2D1::RectF(qbtn.x, qbtn.y, qbtn.x + qbtn.w, qbtn.y + qbtn.h),
+                  10.2f, true, false, qhov ? 0xFFFFFFFF : pal_.accent_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        bool use_quick = snap.bridge_connected || snap.stream_keybind_enabled;
+        actions_.push_back({ qbtn, [this, immediate_hide, use_quick] {
+            hide(immediate_hide);
+            if (use_quick) hub_.quick_toggle_screen_share();
+            else hub_.open_discord_stream_picker();
+        }});
+    }
+
+    // Segmented Tabs + Refresh (y = 42, h = 28)
+    float top = 42.0f;
+    const float seg_w = w - 60.0f;
+    D2D1_RECT_F seg_rc = D2D1::RectF(12.0f, top, 12.0f + seg_w, top + 28.0f);
+    brush_->SetColor(argb_to_d2d(pal_.bg_input));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(seg_rc, 8.0f, 8.0f), brush_.Get());
+    brush_->SetColor(argb_to_d2d(pal_.border));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(seg_rc, 8.0f, 8.0f), brush_.Get(), 1.0f);
+
+    const float tab_inset = 2.5f;
+    const float tab_w = (seg_w - tab_inset * 2.0f - 2.0f) * 0.5f;
+    HitRect tab_mon{ seg_rc.left + tab_inset, top + tab_inset, tab_w, 28.0f - tab_inset * 2.0f };
+    HitRect tab_app{ tab_mon.x + tab_w + 2.0f, top + tab_inset, tab_w, 28.0f - tab_inset * 2.0f };
+    bool tm_hov = tab_mon.contains(hover_x_, hover_y_);
+    bool ta_hov = tab_app.contains(hover_x_, hover_y_);
+
+    if (!ss_show_apps_) {
+        brush_->SetColor(argb_to_d2d(pal_.accent));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(tab_mon.x, tab_mon.y, tab_mon.x + tab_mon.w, tab_mon.y + tab_mon.h), 6.0f, 6.0f), brush_.Get());
+    } else if (tm_hov) {
+        brush_->SetColor(argb_to_d2d(pal_.bg_hover));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(tab_mon.x, tab_mon.y, tab_mon.x + tab_mon.w, tab_mon.y + tab_mon.h), 6.0f, 6.0f), brush_.Get());
+    }
+    draw_text(dc, "Экраны", D2D1::RectF(tab_mon.x, tab_mon.y, tab_mon.x + tab_mon.w, tab_mon.y + tab_mon.h),
+              11.0f, !ss_show_apps_, false, !ss_show_apps_ ? 0xFFFFFFFF : pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    actions_.push_back({ tab_mon, [this] { ss_show_apps_ = false; scroll_y_ = 0.0f; render(); }});
+
+    if (ss_show_apps_) {
+        brush_->SetColor(argb_to_d2d(pal_.accent));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(tab_app.x, tab_app.y, tab_app.x + tab_app.w, tab_app.y + tab_app.h), 6.0f, 6.0f), brush_.Get());
+    } else if (ta_hov) {
+        brush_->SetColor(argb_to_d2d(pal_.bg_hover));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(tab_app.x, tab_app.y, tab_app.x + tab_app.w, tab_app.y + tab_app.h), 6.0f, 6.0f), brush_.Get());
+    }
+    draw_text(dc, "Окна", D2D1::RectF(tab_app.x, tab_app.y, tab_app.x + tab_app.w, tab_app.y + tab_app.h),
+              11.0f, ss_show_apps_, false, ss_show_apps_ ? 0xFFFFFFFF : pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    actions_.push_back({ tab_app, [this] { ss_show_apps_ = true; scroll_y_ = 0.0f; render(); }});
+
+    // Square vector Refresh button (28x28)
+    HitRect ref_btn{ w - 40.0f, top, 28.0f, 28.0f };
+    bool rhov = ref_btn.contains(hover_x_, hover_y_);
+    brush_->SetColor(argb_to_d2d(rhov ? pal_.bg_hover : pal_.bg_elevated));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(ref_btn.x, ref_btn.y, ref_btn.x + ref_btn.w, ref_btn.y + ref_btn.h), 8.0f, 8.0f), brush_.Get());
+    brush_->SetColor(argb_to_d2d(rhov ? pal_.border_strong : pal_.border));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(ref_btn.x, ref_btn.y, ref_btn.x + ref_btn.w, ref_btn.y + ref_btn.h), 8.0f, 8.0f), brush_.Get(), 1.0f);
+    d2d_draw_refresh(dc, brush_.Get(), ref_btn.x + 14.0f, ref_btn.y + 14.0f, 14.0f,
+                     rhov ? pal_.text_primary : pal_.text_secondary);
+    actions_.push_back({ ref_btn, [this] {
+        refresh_capture_sources();
+        render();
+    }});
+
+    top += 36.0f;
+
+    // Optional F19 Keybind Setup Drawer (vanilla Discord)
     if (ss_show_keybind_setup_ && !snap.bridge_connected) {
-        D2D1_RECT_F box = D2D1::RectF(12, top, w - 12, top + 74.0f);
-        brush_->SetColor(argb_to_d2d(pal_.bg_elevated));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(box, 8, 8), brush_.Get());
+        D2D1_RECT_F box = D2D1::RectF(12.0f, top, w - 12.0f, top + 74.0f);
+        brush_->SetColor(argb_to_d2d(pal_.bg_card));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(box, 10.0f, 10.0f), brush_.Get());
         brush_->SetColor(argb_to_d2d(pal_.border));
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(box, 8, 8), brush_.Get(), 1.0f);
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(box, 10.0f, 10.0f), brush_.Get(), 1.0f);
 
         draw_text(dc, "В Discord: Настройки → Горячие клавиши → «Переключить трансляцию»",
-                  D2D1::RectF(box.left + 8, box.top + 5, box.right - 8, box.top + 22),
-                  9.8f, false, false, pal_.text_secondary);
+                  D2D1::RectF(box.left + 8.0f, box.top + 5.0f, box.right - 8.0f, box.top + 22.0f),
+                  9.6f, false, false, pal_.text_secondary);
         draw_text(dc, "Нажмите «Записать клавишу» в Discord, затем кнопку ниже:",
-                  D2D1::RectF(box.left + 8, box.top + 21, box.right - 8, box.top + 36),
-                  9.8f, false, false, pal_.text_muted);
+                  D2D1::RectF(box.left + 8.0f, box.top + 21.0f, box.right - 8.0f, box.top + 36.0f),
+                  9.6f, false, false, pal_.text_muted);
 
         float by = box.top + 41.0f;
-        HitRect send_btn{ box.left + 8, by, (box.right - box.left) - 134.0f, 25.0f };
+        HitRect send_btn{ box.left + 8.0f, by, (box.right - box.left) - 134.0f, 25.0f };
         HitRect key_btn{ send_btn.x + send_btn.w + 6.0f, by, 52.0f, 25.0f };
         HitRect tog_btn{ key_btn.x + key_btn.w + 6.0f, by, 54.0f, 25.0f };
 
@@ -1514,17 +2266,22 @@ void BubbleWindow::render_screenshare(ID2D1DeviceContext* dc, const DiscordSnaps
             ? ("Отправка " + kb_lbl + " через " + std::to_string(snap.keybind_bind_countdown) + "с...")
             : ("Отправить " + kb_lbl + " (3с)");
         bool shov = send_btn.contains(hover_x_, hover_y_);
-        brush_->SetColor(argb_to_d2d(busy ? pal_.amber_soft : (shov ? pal_.accent : pal_.accent_soft)));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(send_btn.x, send_btn.y, send_btn.x + send_btn.w, send_btn.y + send_btn.h), 6, 6), brush_.Get());
-        draw_text(dc, slbl, D2D1::RectF(send_btn.x + 4, send_btn.y, send_btn.x + send_btn.w - 4, send_btn.y + send_btn.h),
+        brush_->SetColor(argb_to_d2d(busy ? pal_.amber_soft : (shov ? pal_.accent_hover : pal_.accent)));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(send_btn.x, send_btn.y, send_btn.x + send_btn.w, send_btn.y + send_btn.h), 6.0f, 6.0f), brush_.Get());
+        draw_text(dc, slbl, D2D1::RectF(send_btn.x + 4.0f, send_btn.y, send_btn.x + send_btn.w - 4.0f, send_btn.y + send_btn.h),
                   10.0f, true, false, busy ? pal_.amber : 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
         actions_.push_back({ send_btn, [this] {
             hub_.start_keybind_bind_helper();
         }});
 
         bool khov = key_btn.contains(hover_x_, hover_y_);
-        brush_->SetColor(argb_to_d2d(khov ? pal_.bg_hover : pal_.bg_surface));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(key_btn.x, key_btn.y, key_btn.x + key_btn.w, key_btn.y + key_btn.h), 6, 6), brush_.Get());
+        brush_->SetColor(argb_to_d2d(khov ? pal_.bg_hover : pal_.bg_elevated));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(key_btn.x, key_btn.y, key_btn.x + key_btn.w, key_btn.y + key_btn.h), 6.0f, 6.0f), brush_.Get());
+        brush_->SetColor(argb_to_d2d(pal_.border));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(key_btn.x, key_btn.y, key_btn.x + key_btn.w, key_btn.y + key_btn.h), 6.0f, 6.0f), brush_.Get(), 1.0f);
         draw_text(dc, kb_lbl, D2D1::RectF(key_btn.x, key_btn.y, key_btn.x + key_btn.w, key_btn.y + key_btn.h),
                   10.0f, true, true, pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
         uint32_t cur_vk = snap.stream_keybind_vk;
@@ -1538,8 +2295,12 @@ void BubbleWindow::render_screenshare(ID2D1DeviceContext* dc, const DiscordSnaps
         }});
 
         bool thov = tog_btn.contains(hover_x_, hover_y_);
-        brush_->SetColor(argb_to_d2d(cur_en ? pal_.green_soft : (thov ? pal_.bg_hover : pal_.bg_surface)));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tog_btn.x, tog_btn.y, tog_btn.x + tog_btn.w, tog_btn.y + tog_btn.h), 6, 6), brush_.Get());
+        brush_->SetColor(argb_to_d2d(cur_en ? pal_.green_soft : (thov ? pal_.bg_hover : pal_.bg_elevated)));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(tog_btn.x, tog_btn.y, tog_btn.x + tog_btn.w, tog_btn.y + tog_btn.h), 6.0f, 6.0f), brush_.Get());
+        brush_->SetColor(argb_to_d2d(cur_en ? pal_.green_border : pal_.border));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(tog_btn.x, tog_btn.y, tog_btn.x + tog_btn.w, tog_btn.y + tog_btn.h), 6.0f, 6.0f), brush_.Get(), 1.0f);
         draw_text(dc, cur_en ? "Вкл" : "Выкл", D2D1::RectF(tog_btn.x, tog_btn.y, tog_btn.x + tog_btn.w, tog_btn.y + tog_btn.h),
                   10.0f, true, false, cur_en ? pal_.green : pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
         actions_.push_back({ tog_btn, [this, cur_vk, cur_en] {
@@ -1549,247 +2310,593 @@ void BubbleWindow::render_screenshare(ID2D1DeviceContext* dc, const DiscordSnaps
         top += 82.0f;
     }
 
-    // Tabs: Экраны | Приложения
-    float tab_w = (w - 30.0f) * 0.5f;
-    HitRect tab_mon{ 12, top, tab_w, 26 };
-    HitRect tab_app{ 18 + tab_w, top, tab_w, 26 };
+    // 2-Column Visual Thumbnail Card Grid (scrollable)
+    const float footer_h = 64.0f;
+    const float footer_y = h - footer_h - 12.0f;
+    const float grid_bot = footer_y - 8.0f;
+    const float list_h = std::max(40.0f, grid_bot - top);
 
-    brush_->SetColor(argb_to_d2d(!ss_show_apps_ ? pal_.accent : pal_.bg_elevated));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tab_mon.x, tab_mon.y, tab_mon.x + tab_mon.w, tab_mon.y + tab_mon.h), 7, 7), brush_.Get());
-    draw_text(dc, "Экраны", D2D1::RectF(tab_mon.x, tab_mon.y, tab_mon.x + tab_mon.w, tab_mon.y + tab_mon.h),
-              11.5f, !ss_show_apps_, false, !ss_show_apps_ ? 0xFFFFFFFF : pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
-    actions_.push_back({ tab_mon, [this] { ss_show_apps_ = false; scroll_y_ = 0; render(); }});
+    dc->PushAxisAlignedClip(D2D1::RectF(10.0f, top, w - 10.0f, grid_bot), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-    brush_->SetColor(argb_to_d2d(ss_show_apps_ ? pal_.accent : pal_.bg_elevated));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tab_app.x, tab_app.y, tab_app.x + tab_app.w, tab_app.y + tab_app.h), 7, 7), brush_.Get());
-    draw_text(dc, "Приложения", D2D1::RectF(tab_app.x, tab_app.y, tab_app.x + tab_app.w, tab_app.y + tab_app.h),
-              11.5f, ss_show_apps_, false, ss_show_apps_ ? 0xFFFFFFFF : pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
-    actions_.push_back({ tab_app, [this] { ss_show_apps_ = true; scroll_y_ = 0; render(); }});
-
-    top += 34.0f;
-    float footer_h = 38.0f;
-    float list_h = h - top - footer_h - 6.0f;
-
-    dc->PushAxisAlignedClip(D2D1::RectF(8, top, w - 8, h - footer_h - 4), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-
-    // Use cached merged source list (rebuilt only when capture sources, snapshot rev, or tab changes!)
     rebuild_merged_sources(snap);
 
-    float row_h = 42.0f;
-    float content_h = static_cast<float>(merged_sources_.size()) * row_h;
+    const float inner_w = w - 24.0f;
+    const float col_gap = 8.0f;
+    const float card_w = (inner_w - col_gap) * 0.5f;
+    const float card_h = 98.0f;
+    const float row_stride = card_h + 8.0f;
+    const size_t num_rows = (merged_sources_.size() + 1) / 2;
+    const float content_h = (num_rows > 0) ? (static_cast<float>(num_rows) * row_stride - 8.0f) : 0.0f;
     max_scroll_y_ = std::max(0.0f, content_h - list_h);
     scroll_y_ = std::clamp(scroll_y_, 0.0f, max_scroll_y_);
 
-    float y = top - scroll_y_;
-    bool immediate_hide = !snap.bridge_connected;
-    for (size_t idx = 0; idx < merged_sources_.size(); ++idx) {
-        if (y + row_h < top - 4 || y > h - footer_h) {
-            y += row_h;
-            continue;
-        }
-        const CaptureSource& src = merged_sources_[idx];
-        bool is_live_src = snap.streaming && !snap.streaming_source_id.empty() && (snap.streaming_source_id == src.id);
-        HitRect rc{ 10, y + 2, w - 20, row_h - 4 };
-        bool hov = rc.contains(hover_x_, hover_y_);
-        brush_->SetColor(argb_to_d2d(is_live_src ? pal_.green_soft : (hov ? pal_.bg_hover : pal_.bg_elevated)));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rc.x, rc.y, rc.x + rc.w, rc.y + rc.h), 8, 8), brush_.Get());
+    if (merged_sources_.empty()) {
+        draw_text(dc, ss_show_apps_ ? "Нет открытых окон" : "Нет доступных экранов",
+                  D2D1::RectF(12.0f, top + 24.0f, w - 12.0f, top + 60.0f),
+                  11.5f, false, false, pal_.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    } else {
+        // Shared gradient stops for top thumbnail preview (#2C2C2C -> #181818)
+        ComPtr<ID2D1GradientStopCollection> preview_stops;
+        D2D1_GRADIENT_STOP stops[2] = {
+            { 0.0f, argb_to_d2d(0xFF2C2C2C) },
+            { 1.0f, argb_to_d2d(0xFF181818) }
+        };
+        dc->CreateGradientStopCollection(stops, 2, &preview_stops);
 
-        // Icon
-        float ix = rc.x + 10;
-        float iy = rc.y + 7;
-        if (!src.icon_bgra.empty() && src.icon_w > 0) {
-            if (CachedD2DBitmap* cached = get_or_upload_bitmap(dc, src.icon_cache_key, src.icon_bgra.data(), src.icon_w, src.icon_h)) {
-                if (cached->bmp) {
-                    dc->DrawBitmap(cached->bmp.Get(), D2D1::RectF(ix, iy, ix + 24, iy + 24));
+        int monitor_ordinal = 0;
+        for (size_t idx = 0; idx < merged_sources_.size(); ++idx) {
+            const CaptureSource& src = merged_sources_[idx];
+            if (src.is_monitor) ++monitor_ordinal;
+
+            size_t row = idx / 2;
+            size_t col = idx % 2;
+            float cx = 12.0f + static_cast<float>(col) * (card_w + col_gap);
+            float cy = top - scroll_y_ + static_cast<float>(row) * row_stride;
+            if (cy + card_h < top - 4.0f || cy > grid_bot + 4.0f) continue;
+
+            bool is_live_src = snap.streaming && !snap.streaming_source_id.empty() && (snap.streaming_source_id == src.id);
+            HitRect rc{ cx, cy, card_w, card_h };
+            bool hov = rc.contains(hover_x_, hover_y_);
+            D2D1_RECT_F card_rect = D2D1::RectF(rc.x, rc.y, rc.x + rc.w, rc.y + rc.h);
+
+            // Card background (bottom caption area inherits card fill)
+            brush_->SetColor(argb_to_d2d(hov ? pal_.bg_hover : pal_.bg_card));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(card_rect, 10.0f, 10.0f), brush_.Get());
+
+            // Top preview box (h = 68px, clipped to top 68px of rounded card)
+            const float prev_h = 68.0f;
+            D2D1_RECT_F prev_rect = D2D1::RectF(rc.x + 1.0f, rc.y + 1.0f, rc.x + rc.w - 1.0f, rc.y + prev_h);
+            dc->PushAxisAlignedClip(prev_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            {
+                ComPtr<ID2D1LinearGradientBrush> grad_br;
+                if (preview_stops &&
+                    SUCCEEDED(dc->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, prev_rect.top), D2D1::Point2F(0.0f, prev_rect.bottom)),
+                        preview_stops.Get(), &grad_br)) && grad_br) {
+                    dc->FillRoundedRectangle(D2D1::RoundedRect(card_rect, 10.0f, 10.0f), grad_br.Get());
+                } else {
+                    brush_->SetColor(argb_to_d2d(0xFF222222));
+                    dc->FillRoundedRectangle(D2D1::RoundedRect(card_rect, 10.0f, 10.0f), brush_.Get());
+                }
+
+                float pcx = (prev_rect.left + prev_rect.right) * 0.5f;
+                float pcy = (prev_rect.top + prev_rect.bottom) * 0.5f;
+
+                if (src.is_monitor) {
+                    // Stylized monitor bezel + stand
+                    D2D1_RECT_F bezel = D2D1::RectF(pcx - 36.0f, pcy - 20.0f, pcx + 36.0f, pcy + 16.0f);
+                    brush_->SetColor(argb_to_d2d(0x14FFFFFF));
+                    dc->FillRoundedRectangle(D2D1::RoundedRect(bezel, 4.0f, 4.0f), brush_.Get());
+                    brush_->SetColor(argb_to_d2d(0x30FFFFFF));
+                    dc->DrawRoundedRectangle(D2D1::RoundedRect(bezel, 4.0f, 4.0f), brush_.Get(), 1.1f);
+                    // Monitor stand neck + base
+                    dc->DrawLine(D2D1::Point2F(pcx, bezel.bottom), D2D1::Point2F(pcx, bezel.bottom + 5.0f), brush_.Get(), 1.5f);
+                    dc->DrawLine(D2D1::Point2F(pcx - 12.0f, bezel.bottom + 5.0f), D2D1::Point2F(pcx + 12.0f, bezel.bottom + 5.0f), brush_.Get(), 1.5f);
+
+                    // Large translucent display number
+                    draw_text(dc, std::to_string(monitor_ordinal), bezel,
+                              19.0f, true, true, 0x45FFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+                    // Bottom-right resolution pill
+                    if (src.height > 0) {
+                        std::string res = std::to_string(src.height) + "p";
+                        D2D1_RECT_F rpill = D2D1::RectF(prev_rect.right - 40.0f, prev_rect.bottom - 18.0f, prev_rect.right - 5.0f, prev_rect.bottom - 4.0f);
+                        brush_->SetColor(argb_to_d2d(0x99121212));
+                        dc->FillRoundedRectangle(D2D1::RoundedRect(rpill, 4.0f, 4.0f), brush_.Get());
+                        draw_text(dc, res, rpill, 8.8f, true, true, pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    }
+                } else {
+                    // Centered 28x28 app icon or rounded monogram badge
+                    D2D1_RECT_F icon_rc = D2D1::RectF(pcx - 14.0f, pcy - 18.0f, pcx + 14.0f, pcy + 10.0f);
+                    bool drew_icon = false;
+                    if (!src.icon_bgra.empty() && src.icon_w > 0 && src.icon_h > 0) {
+                        if (CachedD2DBitmap* cached = get_or_upload_bitmap(dc, src.icon_cache_key, src.icon_bgra.data(), src.icon_w, src.icon_h)) {
+                            if (cached->bmp) {
+                                dc->DrawBitmap(cached->bmp.Get(), icon_rc);
+                                drew_icon = true;
+                            }
+                        }
+                    }
+                    if (!drew_icon) {
+                        brush_->SetColor(argb_to_d2d(pal_.accent_soft));
+                        dc->FillRoundedRectangle(D2D1::RoundedRect(icon_rc, 7.0f, 7.0f), brush_.Get());
+                        brush_->SetColor(argb_to_d2d(pal_.accent_border));
+                        dc->DrawRoundedRectangle(D2D1::RoundedRect(icon_rc, 7.0f, 7.0f), brush_.Get(), 1.0f);
+                        draw_text(dc, utf8_first_char(src.title), icon_rc,
+                                  12.0f, true, false, pal_.accent_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    }
+
+                    // Bottom-right subtle exe subtitle
+                    if (!src.subtitle.empty()) {
+                        draw_text(dc, src.subtitle,
+                                  D2D1::RectF(prev_rect.left + 8.0f, prev_rect.bottom - 18.0f, prev_rect.right - 6.0f, prev_rect.bottom - 3.0f),
+                                  8.8f, false, true, pal_.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    }
+                }
+
+                // Top-left bright green LIVE badge
+                if (is_live_src) {
+                    D2D1_RECT_F live_b = D2D1::RectF(prev_rect.left + 6.0f, prev_rect.top + 6.0f, prev_rect.left + 40.0f, prev_rect.top + 20.0f);
+                    brush_->SetColor(argb_to_d2d(pal_.green));
+                    dc->FillRoundedRectangle(D2D1::RoundedRect(live_b, 4.0f, 4.0f), brush_.Get());
+                    draw_text(dc, "LIVE", live_b, 8.5f, true, true, 0xFF111111, DWRITE_TEXT_ALIGNMENT_CENTER);
                 }
             }
-        } else {
-            brush_->SetColor(argb_to_d2d(is_live_src ? pal_.green_soft : pal_.accent_soft));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(ix, iy, ix + 24, iy + 24), 6, 6), brush_.Get());
-            draw_text(dc, src.is_monitor ? "M" : "A", D2D1::RectF(ix, iy, ix + 24, iy + 24),
-                      11.0f, true, true, is_live_src ? pal_.green : pal_.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
+            dc->PopAxisAlignedClip();
+
+            // Subtle divider between preview and caption
+            brush_->SetColor(argb_to_d2d(0x18FFFFFF));
+            dc->DrawLine(D2D1::Point2F(rc.x + 1.0f, rc.y + prev_h), D2D1::Point2F(rc.x + rc.w - 1.0f, rc.y + prev_h), brush_.Get(), 1.0f);
+
+            // Bottom caption (h = 30px)
+            draw_text(dc, src.title,
+                      D2D1::RectF(rc.x + 8.0f, rc.y + prev_h, rc.x + rc.w - 8.0f, rc.y + card_h),
+                      11.0f, true, false, is_live_src ? pal_.green : pal_.text_primary);
+
+            // Outer card border
+            brush_->SetColor(argb_to_d2d(is_live_src ? pal_.green : (hov ? pal_.border_strong : pal_.border)));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(card_rect, 10.0f, 10.0f), brush_.Get(), is_live_src ? 1.5f : 1.0f);
+
+            actions_.push_back({ rc, [this, idx, immediate_hide] {
+                if (idx < merged_sources_.size()) {
+                    CaptureSource chosen = merged_sources_[idx];
+                    hide(immediate_hide);
+                    hub_.start_screen_share(chosen, ss_settings_);
+                }
+            }});
         }
-
-        float title_right = is_live_src ? (rc.x + rc.w - 48) : (rc.x + rc.w - 10);
-        draw_text(dc, src.title, D2D1::RectF(ix + 32, rc.y + 3, title_right, rc.y + 20),
-                  11.5f, true, false, is_live_src ? pal_.green : pal_.text_primary);
-        draw_text(dc, src.subtitle, D2D1::RectF(ix + 32, rc.y + 19, title_right, rc.y + 34),
-                  10.0f, false, false, pal_.text_secondary);
-
-        if (is_live_src) {
-            draw_text(dc, "LIVE", D2D1::RectF(rc.x + rc.w - 46, rc.y + 9, rc.x + rc.w - 8, rc.y + 29),
-                      9.5f, true, true, pal_.green, DWRITE_TEXT_ALIGNMENT_TRAILING);
-        }
-
-        actions_.push_back({ rc, [this, idx, immediate_hide] {
-            if (idx < merged_sources_.size()) {
-                CaptureSource chosen = merged_sources_[idx];
-                hide(immediate_hide);
-                hub_.start_screen_share(chosen, ss_settings_);
-            }
-        }});
-        y += row_h;
     }
 
     dc->PopAxisAlignedClip();
 
-    // Footer quality strip (Resolution / FPS / Audio)
-    float fy = h - footer_h + 4.0f;
-    auto draw_pill = [&](float x, float pw, const std::string& lbl, bool active, std::function<void()> fn) {
-        HitRect r{ x, fy, pw, 26 };
+    // Bottom Segmented Quality Card (h = 64px)
+    D2D1_RECT_F qcard = D2D1::RectF(12.0f, footer_y, w - 12.0f, footer_y + footer_h);
+    brush_->SetColor(argb_to_d2d(pal_.bg_card));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(qcard, 10.0f, 10.0f), brush_.Get());
+    brush_->SetColor(argb_to_d2d(pal_.border));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(qcard, 10.0f, 10.0f), brush_.Get(), 1.0f);
+
+    auto draw_chip = [&](float cx, float cy, float cw, float ch, const std::string& lbl, bool active, bool green_style, std::function<void()> fn) {
+        HitRect r{ cx, cy, cw, ch };
         bool hov = r.contains(hover_x_, hover_y_);
-        brush_->SetColor(argb_to_d2d(active ? pal_.accent_soft : (hov ? pal_.bg_hover : pal_.bg_elevated)));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.x, r.y, r.x + r.w, r.y + r.h), 6, 6), brush_.Get());
+        uint32_t bg = active
+            ? (green_style ? pal_.green_soft : pal_.accent)
+            : (hov ? pal_.bg_hover : pal_.bg_elevated);
+        uint32_t fg = active
+            ? (green_style ? pal_.green : 0xFFFFFFFF)
+            : (hov ? pal_.text_primary : pal_.text_secondary);
+        brush_->SetColor(argb_to_d2d(bg));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.x, r.y, r.x + r.w, r.y + r.h), 6.0f, 6.0f), brush_.Get());
+        if (active && green_style) {
+            brush_->SetColor(argb_to_d2d(pal_.green_border));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.x, r.y, r.x + r.w, r.y + r.h), 6.0f, 6.0f), brush_.Get(), 1.0f);
+        }
         draw_text(dc, lbl, D2D1::RectF(r.x, r.y, r.x + r.w, r.y + r.h),
-                  10.5f, active, true, active ? pal_.text_primary : pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+                  9.8f, active, true, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
         actions_.push_back({ r, std::move(fn) });
     };
 
-    std::string res_lbl = (ss_settings_.resolution == 0) ? "Исх." : (std::to_string(ss_settings_.resolution) + "p");
-    draw_pill(12, 82, res_lbl, true, [this] {
-        if (ss_settings_.resolution == 720) ss_settings_.resolution = 1080;
-        else if (ss_settings_.resolution == 1080) ss_settings_.resolution = 0;
-        else ss_settings_.resolution = 720;
-        render();
+    // Row 1: Качество -> 720p | 1080p | Исх.
+    float r1y = qcard.top + 7.0f;
+    draw_text(dc, "Качество", D2D1::RectF(qcard.left + 10.0f, r1y, qcard.left + 96.0f, r1y + 22.0f),
+              10.5f, false, false, pal_.text_secondary);
+    float rx = qcard.right - 10.0f;
+    draw_chip(rx - 52.0f, r1y, 52.0f, 22.0f, "Исх.", ss_settings_.resolution == 0, false, [this] {
+        ss_settings_.resolution = 0; render();
     });
-    draw_pill(100, 82, std::to_string(ss_settings_.fps) + " FPS", true, [this] {
-        ss_settings_.fps = (ss_settings_.fps == 30) ? 60 : 30;
-        render();
+    rx -= 56.0f;
+    draw_chip(rx - 54.0f, r1y, 54.0f, 22.0f, "1080p", ss_settings_.resolution == 1080, false, [this] {
+        ss_settings_.resolution = 1080; render();
     });
-    draw_pill(188, w - 200, ss_settings_.include_audio ? "Звук: Вкл" : "Звук: Выкл", ss_settings_.include_audio, [this] {
-        ss_settings_.include_audio = !ss_settings_.include_audio;
-        render();
+    rx -= 58.0f;
+    draw_chip(rx - 50.0f, r1y, 50.0f, 22.0f, "720p", ss_settings_.resolution == 720, false, [this] {
+        ss_settings_.resolution = 720; render();
+    });
+
+    // Row 2: Частота и звук -> 30 | 60 FPS | Звук Вкл/Выкл
+    float r2y = qcard.top + 35.0f;
+    draw_text(dc, "Частота и звук", D2D1::RectF(qcard.left + 10.0f, r2y, qcard.left + 114.0f, r2y + 22.0f),
+              10.5f, false, false, pal_.text_secondary);
+    rx = qcard.right - 10.0f;
+    draw_chip(rx - 72.0f, r2y, 72.0f, 22.0f, ss_settings_.include_audio ? "Звук Вкл" : "Выкл",
+              ss_settings_.include_audio, true, [this] {
+        ss_settings_.include_audio = !ss_settings_.include_audio; render();
+    });
+    rx -= 76.0f;
+    draw_chip(rx - 54.0f, r2y, 54.0f, 22.0f, "60 FPS", ss_settings_.fps == 60, false, [this] {
+        ss_settings_.fps = 60; render();
+    });
+    rx -= 58.0f;
+    draw_chip(rx - 36.0f, r2y, 36.0f, 22.0f, "30", ss_settings_.fps == 30, false, [this] {
+        ss_settings_.fps = 30; render();
     });
 }
 
 void BubbleWindow::render_volume(ID2D1DeviceContext* dc, const DiscordSnapshot& snap, float w, float h) {
-    draw_text(dc, "Громкость Discord", D2D1::RectF(14, 10, w - 14, 32), 13.0f, true, false, pal_.text_primary);
+    (void)h;
+    // Header (y = 10, h = 24)
+    draw_text(dc, "Микшер звука", D2D1::RectF(14.0f, 10.0f, w - 92.0f, 34.0f), 13.0f, true, false, pal_.text_primary);
 
-    float y = 42.0f;
+    HitRect reset_btn{ w - 86.0f, 11.0f, 74.0f, 22.0f };
+    bool rhov = reset_btn.contains(hover_x_, hover_y_);
+    brush_->SetColor(argb_to_d2d(rhov ? pal_.bg_hover : pal_.bg_elevated));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(reset_btn.x, reset_btn.y, reset_btn.x + reset_btn.w, reset_btn.y + reset_btn.h), 6.0f, 6.0f), brush_.Get());
+    brush_->SetColor(argb_to_d2d(rhov ? pal_.border_strong : pal_.border));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(reset_btn.x, reset_btn.y, reset_btn.x + reset_btn.w, reset_btn.y + reset_btn.h), 6.0f, 6.0f), brush_.Get(), 1.0f);
+    draw_text(dc, "Сброс 100%", D2D1::RectF(reset_btn.x, reset_btn.y, reset_btn.x + reset_btn.w, reset_btn.y + reset_btn.h),
+              9.8f, false, false, rhov ? pal_.text_primary : pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    bool has_voice_ctl = (snap.rpc_connected || snap.bridge_connected);
+    actions_.push_back({ reset_btn, [this, has_voice_ctl] {
+        hub_.set_wasapi_volume(1.0f);
+        if (has_voice_ctl) {
+            hub_.set_output_volume(100.0f);
+            hub_.set_input_volume(100.0f);
+        }
+    }});
 
-    // 1. WASAPI Discord Master Volume
+    // Card 1 — Discord (WASAPI) (y = 40, h = 80)
     {
+        D2D1_RECT_F card = D2D1::RectF(12.0f, 40.0f, w - 12.0f, 120.0f);
+        brush_->SetColor(argb_to_d2d(snap.wasapi_muted ? with_alpha(pal_.bg_card, 0xF8) : pal_.bg_card));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(card, 10.0f, 10.0f), brush_.Get());
+        if (snap.wasapi_muted) {
+            brush_->SetColor(argb_to_d2d(with_alpha(pal_.red, 0x12)));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(card, 10.0f, 10.0f), brush_.Get());
+        }
+        brush_->SetColor(argb_to_d2d(snap.wasapi_muted ? pal_.red_border : pal_.border));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(card, 10.0f, 10.0f), brush_.Get(), 1.0f);
+
         float disp_wasapi = (drag_kind_ == DragKind::WasapiVol) ? drag_value_ : snap.wasapi_volume;
         float live_peak = hub_.wasapi().peak();
         last_rendered_peak_ = live_peak;
         int pct = static_cast<int>(std::round(disp_wasapi * 100.0f));
-        draw_text(dc, "Приложение (WASAPI)", D2D1::RectF(14, y, w - 80, y + 18), 11.5f, false, false, pal_.text_secondary);
-        HitRect mute_tag{ w - 66, y, 52, 18 };
-        bool mhov = mute_tag.contains(hover_x_, hover_y_);
-        brush_->SetColor(argb_to_d2d(snap.wasapi_muted ? pal_.red_soft : (mhov ? pal_.bg_hover : pal_.bg_elevated)));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(mute_tag.x, mute_tag.y, mute_tag.x + mute_tag.w, mute_tag.y + mute_tag.h), 5, 5), brush_.Get());
-        draw_text(dc, snap.wasapi_muted ? "MUTE" : (std::to_string(pct) + "%"),
-                  D2D1::RectF(mute_tag.x, mute_tag.y, mute_tag.x + mute_tag.w, mute_tag.y + mute_tag.h),
-                  10.5f, true, true, snap.wasapi_muted ? pal_.red : pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
-        actions_.push_back({ mute_tag, [this] { hub_.toggle_wasapi_mute(); }});
 
-        HitRect trk{ 14, y + 22, w - 28, 22 };
-        draw_slider(dc, trk.x, trk.y, trk.w, trk.h, disp_wasapi,
-                    snap.wasapi_muted ? pal_.red : pal_.green, live_peak);
+        HitRect mbtn{ card.left + 10.0f, card.top + 14.0f, 28.0f, 28.0f };
+        bool mhov = mbtn.contains(hover_x_, hover_y_);
+        uint32_t mbg = snap.wasapi_muted
+            ? (mhov ? pal_.red_dark : pal_.red_soft)
+            : (mhov ? with_alpha(pal_.green, 0x42) : pal_.green_soft);
+        uint32_t mbrd = snap.wasapi_muted ? (mhov ? pal_.red : pal_.red_border) : pal_.green_border;
+        brush_->SetColor(argb_to_d2d(mbg));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(mbtn.x, mbtn.y, mbtn.x + mbtn.w, mbtn.y + mbtn.h), 7.0f, 7.0f), brush_.Get());
+        brush_->SetColor(argb_to_d2d(mbrd));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(mbtn.x, mbtn.y, mbtn.x + mbtn.w, mbtn.y + mbtn.h), 7.0f, 7.0f), brush_.Get(), 1.0f);
+        d2d_draw_volume(dc, brush_.Get(), mbtn.x + 14.0f, mbtn.y + 14.0f, 15.0f,
+                        snap.wasapi_muted ? (mhov ? 0xFFFFFFFF : pal_.red) : pal_.green, snap.wasapi_muted);
+        actions_.push_back({ mbtn, [this] { hub_.toggle_wasapi_mute(); }});
+
+        float rx = card.left + 48.0f;
+        float rw = (card.right - 12.0f) - rx;
+        draw_text(dc, "Discord (WASAPI)", D2D1::RectF(rx, card.top + 8.0f, rx + rw - 54.0f, card.top + 25.0f),
+                  11.5f, true, false, snap.wasapi_muted ? pal_.text_secondary : pal_.text_primary);
+
+        if (snap.wasapi_muted) {
+            HitRect mute_pill{ rx + rw - 48.0f, card.top + 7.5f, 48.0f, 18.0f };
+            bool mphov = mute_pill.contains(hover_x_, hover_y_);
+            brush_->SetColor(argb_to_d2d(mphov ? pal_.red_dark : pal_.red_soft));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(mute_pill.x, mute_pill.y, mute_pill.x + mute_pill.w, mute_pill.y + mute_pill.h), 5.0f, 5.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(pal_.red_border));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(mute_pill.x, mute_pill.y, mute_pill.x + mute_pill.w, mute_pill.y + mute_pill.h), 5.0f, 5.0f), brush_.Get(), 1.0f);
+            draw_text(dc, "MUTE", D2D1::RectF(mute_pill.x, mute_pill.y, mute_pill.x + mute_pill.w, mute_pill.y + mute_pill.h),
+                      9.5f, true, true, mphov ? 0xFFFFFFFF : pal_.red, DWRITE_TEXT_ALIGNMENT_CENTER);
+            actions_.push_back({ mute_pill, [this] { hub_.toggle_wasapi_mute(); }});
+        } else {
+            draw_text(dc, std::to_string(pct) + "%",
+                      D2D1::RectF(rx + rw - 48.0f, card.top + 9.0f, rx + rw, card.top + 25.0f),
+                      10.5f, true, true, pal_.green, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        }
+
+        HitRect trk{ rx, card.top + 28.0f, rw, 22.0f };
+        draw_slider(dc, trk.x, trk.y, trk.w, trk.h, snap.wasapi_muted ? 0.0f : disp_wasapi,
+                    snap.wasapi_muted ? pal_.red : pal_.green, 0.0f, false);
         sliders_.push_back({ DragKind::WasapiVol, {}, trk, 0.0f, 1.0f });
-        y += 56.0f;
+
+        // Bottom of Card 1: 12-segment LED Peak Meter (or crisp red Muted indicator strip)
+        if (snap.wasapi_muted) {
+            D2D1_RECT_F mstrip = D2D1::RectF(card.left + 10.0f, card.top + 56.0f, card.right - 10.0f, card.top + 73.0f);
+            brush_->SetColor(argb_to_d2d(with_alpha(pal_.red, 0x1E)));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(mstrip, 5.0f, 5.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(pal_.red));
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(mstrip.left + 10.0f, (mstrip.top + mstrip.bottom) * 0.5f), 2.8f, 2.8f), brush_.Get());
+            draw_text(dc, "Звук приложения выключен",
+                      D2D1::RectF(mstrip.left + 18.0f, mstrip.top, mstrip.right - 6.0f, mstrip.bottom),
+                      9.5f, true, false, pal_.red, DWRITE_TEXT_ALIGNMENT_LEADING);
+        } else {
+            constexpr int kSegments = 12;
+            const float led_x0 = card.left + 10.0f;
+            const float led_total_w = (card.right - card.left) - 20.0f;
+            const float led_gap = 3.0f;
+            const float seg_w = (led_total_w - led_gap * static_cast<float>(kSegments - 1)) / static_cast<float>(kSegments);
+            const float led_y = card.top + 66.0f;
+            const float led_h = 4.0f;
+            float eff_peak = std::clamp(live_peak, 0.0f, 1.0f);
+
+            for (int i = 0; i < kSegments; ++i) {
+                float sx = led_x0 + static_cast<float>(i) * (seg_w + led_gap);
+                float thresh = (static_cast<float>(i) + 0.45f) / static_cast<float>(kSegments);
+                bool lit = eff_peak >= thresh;
+                uint32_t col = 0x1CFFFFFF;
+                if (lit) {
+                    if (i <= 7) col = pal_.green;
+                    else if (i <= 9) col = pal_.amber;
+                    else col = pal_.red;
+                }
+                brush_->SetColor(argb_to_d2d(col));
+                dc->FillRoundedRectangle(D2D1::RoundedRect(
+                    D2D1::RectF(sx, led_y, sx + seg_w, led_y + led_h), 2.0f, 2.0f), brush_.Get());
+            }
+        }
     }
 
-    if (snap.rpc_connected || snap.bridge_connected) {
-        // 2. Discord Voice Output Volume (0..200%)
+    if (has_voice_ctl) {
+        // Card 2 — Выход голоса (y = 128, h = 60)
         {
+            D2D1_RECT_F card = D2D1::RectF(12.0f, 128.0f, w - 12.0f, 188.0f);
+            brush_->SetColor(argb_to_d2d(pal_.bg_card));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(card, 10.0f, 10.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(pal_.border));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(card, 10.0f, 10.0f), brush_.Get(), 1.0f);
+
             float disp_out = (drag_kind_ == DragKind::OutputVol) ? drag_value_ : snap.output_volume;
             int pct = static_cast<int>(std::round(disp_out));
-            draw_text(dc, "Выход голоса", D2D1::RectF(14, y, w - 70, y + 18), 11.5f, false, false, pal_.text_secondary);
-            draw_text(dc, std::to_string(pct) + "%", D2D1::RectF(w - 66, y, w - 14, y + 18),
-                      11.0f, true, true, pal_.text_primary, DWRITE_TEXT_ALIGNMENT_TRAILING);
-            HitRect trk{ 14, y + 22, w - 28, 22 };
-            draw_slider(dc, trk.x, trk.y, trk.w, trk.h, disp_out / 200.0f, pal_.accent);
+
+            HitRect dbtn{ card.left + 10.0f, card.top + 16.0f, 28.0f, 28.0f };
+            bool dhov = dbtn.contains(hover_x_, hover_y_);
+            uint32_t dbg = snap.self_deaf
+                ? (dhov ? pal_.red_dark : pal_.red_soft)
+                : (dhov ? with_alpha(pal_.accent, 0x48) : pal_.accent_soft);
+            uint32_t dbrd = snap.self_deaf ? pal_.red_border : pal_.accent_border;
+            brush_->SetColor(argb_to_d2d(dbg));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(dbtn.x, dbtn.y, dbtn.x + dbtn.w, dbtn.y + dbtn.h), 7.0f, 7.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(dbrd));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(dbtn.x, dbtn.y, dbtn.x + dbtn.w, dbtn.y + dbtn.h), 7.0f, 7.0f), brush_.Get(), 1.0f);
+            d2d_draw_headphones(dc, brush_.Get(), dbtn.x + 14.0f, dbtn.y + 14.0f, 15.0f,
+                                snap.self_deaf ? (dhov ? 0xFFFFFFFF : pal_.red) : pal_.accent_text, snap.self_deaf);
+            actions_.push_back({ dbtn, [this] { hub_.toggle_deaf(); }});
+
+            float rx = card.left + 48.0f;
+            float rw = (card.right - 12.0f) - rx;
+            draw_text(dc, "Выход голоса", D2D1::RectF(rx, card.top + 8.0f, rx + rw - 44.0f, card.top + 24.0f),
+                      11.5f, true, false, pal_.text_primary);
+            draw_text(dc, std::to_string(pct) + "%",
+                      D2D1::RectF(rx + rw - 48.0f, card.top + 8.0f, rx + rw, card.top + 24.0f),
+                      10.5f, true, true, snap.self_deaf ? pal_.red : pal_.accent_text, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+            HitRect trk{ rx, card.top + 28.0f, rw, 22.0f };
+            draw_slider(dc, trk.x, trk.y, trk.w, trk.h, disp_out / 200.0f,
+                        snap.self_deaf ? pal_.red : pal_.accent, 0.0f, true);
             sliders_.push_back({ DragKind::OutputVol, {}, trk, 0.0f, 200.0f });
-            y += 52.0f;
         }
-        // 3. Discord Microphone Input Volume (0..100%)
+
+        // Card 3 — Микрофон (y = 196, h = 60)
         {
+            D2D1_RECT_F card = D2D1::RectF(12.0f, 196.0f, w - 12.0f, 256.0f);
+            brush_->SetColor(argb_to_d2d(pal_.bg_card));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(card, 10.0f, 10.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(pal_.border));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(card, 10.0f, 10.0f), brush_.Get(), 1.0f);
+
             float disp_in = (drag_kind_ == DragKind::InputVol) ? drag_value_ : snap.input_volume;
             int pct = static_cast<int>(std::round(disp_in));
-            draw_text(dc, "Микрофон", D2D1::RectF(14, y, w - 70, y + 18), 11.5f, false, false, pal_.text_secondary);
-            draw_text(dc, std::to_string(pct) + "%", D2D1::RectF(w - 66, y, w - 14, y + 18),
-                      11.0f, true, true, pal_.text_primary, DWRITE_TEXT_ALIGNMENT_TRAILING);
-            HitRect trk{ 14, y + 22, w - 28, 22 };
+
+            HitRect mbtn{ card.left + 10.0f, card.top + 16.0f, 28.0f, 28.0f };
+            bool mhov = mbtn.contains(hover_x_, hover_y_);
+            uint32_t mbg = snap.self_mute
+                ? (mhov ? pal_.red_dark : pal_.red_soft)
+                : (mhov ? pal_.bg_hover : pal_.bg_elevated);
+            uint32_t mbrd = snap.self_mute ? pal_.red_border : pal_.border;
+            brush_->SetColor(argb_to_d2d(mbg));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(mbtn.x, mbtn.y, mbtn.x + mbtn.w, mbtn.y + mbtn.h), 7.0f, 7.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(mbrd));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(mbtn.x, mbtn.y, mbtn.x + mbtn.w, mbtn.y + mbtn.h), 7.0f, 7.0f), brush_.Get(), 1.0f);
+            d2d_draw_mic(dc, brush_.Get(), mbtn.x + 14.0f, mbtn.y + 14.0f, 15.0f,
+                         snap.self_mute ? (mhov ? 0xFFFFFFFF : pal_.red) : pal_.text_primary, snap.self_mute);
+            actions_.push_back({ mbtn, [this] { hub_.toggle_mute(); }});
+
+            float rx = card.left + 48.0f;
+            float rw = (card.right - 12.0f) - rx;
+            draw_text(dc, "Микрофон", D2D1::RectF(rx, card.top + 8.0f, rx + rw - 44.0f, card.top + 24.0f),
+                      11.5f, true, false, pal_.text_primary);
+            draw_text(dc, std::to_string(pct) + "%",
+                      D2D1::RectF(rx + rw - 48.0f, card.top + 8.0f, rx + rw, card.top + 24.0f),
+                      10.5f, true, true, snap.self_mute ? pal_.red : pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+            HitRect trk{ rx, card.top + 28.0f, rw, 22.0f };
             draw_slider(dc, trk.x, trk.y, trk.w, trk.h, disp_in / 100.0f,
-                        snap.self_mute ? pal_.red : pal_.accent);
+                        snap.self_mute ? pal_.red : pal_.accent, 0.0f, false);
             sliders_.push_back({ DragKind::InputVol, {}, trk, 0.0f, 100.0f });
         }
     }
-    (void)h;
 }
 
 void BubbleWindow::render_ping(ID2D1DeviceContext* dc, const DiscordSnapshot& snap, float w, float h) {
-    draw_text(dc, "Соединение и пинг", D2D1::RectF(14, 10, w - 95, 32), 13.0f, true, false, pal_.text_primary);
+    // Header (y = 10, h = 24)
+    draw_text(dc, "Соединение и пинг", D2D1::RectF(14.0f, 10.0f, w - 88.0f, 34.0f), 13.0f, true, false, pal_.text_primary);
 
-    // Transport badge
     std::string tr_lbl = (snap.transport == TransportKind::LocalBridge) ? "BRIDGE"
                        : (snap.transport == TransportKind::LocalRpc)    ? "RPC"
                        : (snap.transport == TransportKind::WasapiOnly)  ? "WASAPI" : "OFFLINE";
-    uint32_t tr_col = (snap.transport == TransportKind::LocalBridge || snap.transport == TransportKind::LocalRpc)
-                      ? pal_.green : pal_.amber;
-    brush_->SetColor(argb_to_d2d(with_alpha(tr_col, 0x30)));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(w - 84, 11, w - 12, 30), 6, 6), brush_.Get());
-    draw_text(dc, tr_lbl, D2D1::RectF(w - 84, 11, w - 12, 30), 10.0f, true, true, tr_col, DWRITE_TEXT_ALIGNMENT_CENTER);
+    bool is_rtc = (snap.transport == TransportKind::LocalBridge || snap.transport == TransportKind::LocalRpc);
+    bool is_wasapi = (snap.transport == TransportKind::WasapiOnly);
+    uint32_t tr_bg  = is_rtc ? pal_.green_soft : (is_wasapi ? pal_.amber_soft : pal_.bg_elevated);
+    uint32_t tr_col = is_rtc ? pal_.green      : (is_wasapi ? pal_.amber      : pal_.text_muted);
+    D2D1_RECT_F tr_rc = D2D1::RectF(w - 80.0f, 12.0f, w - 14.0f, 31.0f);
+    brush_->SetColor(argb_to_d2d(tr_bg));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(tr_rc, 6.0f, 6.0f), brush_.Get());
+    if (is_rtc) {
+        brush_->SetColor(argb_to_d2d(pal_.green_border));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(tr_rc, 6.0f, 6.0f), brush_.Get(), 1.0f);
+    }
+    draw_text(dc, tr_lbl, tr_rc, 9.5f, true, true, tr_col, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-    // Big ping readout
+    // Hero KPI Row (y = 40, h = 38)
     int p_ms = snap.ping.last_ping > 0 ? snap.ping.last_ping : snap.ping.average_ping;
     uint32_t p_col = ping_color(pal_, p_ms);
-    std::string big_txt = p_ms > 0 ? (std::to_string(p_ms) + " ms") : "-- ms";
-    draw_text(dc, big_txt, D2D1::RectF(14, 38, 130, 74), 24.0f, true, true, p_col);
+    std::string num_txt = (p_ms > 0) ? std::to_string(p_ms) : "--";
+    float num_w = std::min(104.0f, measure_text_width(num_txt, 26.0f, true, true) + 4.0f);
+    draw_text(dc, num_txt, D2D1::RectF(14.0f, 40.0f, 14.0f + num_w, 78.0f), 26.0f, true, true, p_col);
+    draw_text(dc, "ms", D2D1::RectF(14.0f + num_w + 2.0f, 52.0f, 14.0f + num_w + 30.0f, 76.0f),
+              12.0f, false, true, pal_.text_secondary);
 
     std::string avg_txt = "Средний: " + (snap.ping.average_ping > 0 ? (std::to_string(snap.ping.average_ping) + " ms") : "--");
-    draw_text(dc, avg_txt, D2D1::RectF(132, 42, w - 14, 58), 11.0f, false, true, pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    draw_text(dc, avg_txt, D2D1::RectF(126.0f, 43.0f, w - 14.0f, 59.0f),
+              10.5f, false, true, pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_TRAILING);
     std::string host_txt = snap.ping.hostname.empty() ? snap.status_text : snap.ping.hostname;
-    draw_text(dc, host_txt, D2D1::RectF(132, 58, w - 14, 74), 10.0f, false, false, pal_.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    draw_text(dc, host_txt, D2D1::RectF(126.0f, 59.0f, w - 14.0f, 75.0f),
+              10.0f, false, true, pal_.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-    // Sparkline chart box
-    D2D1_RECT_F chart = D2D1::RectF(14, 82, w - 14, 152);
-    brush_->SetColor(argb_to_d2d(pal_.bg_elevated));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(chart, 8, 8), brush_.Get());
+    // Smooth Area Sparkline Card (y = 86, h = 84)
+    D2D1_RECT_F chart = D2D1::RectF(14.0f, 86.0f, w - 14.0f, 170.0f);
+    brush_->SetColor(argb_to_d2d(pal_.bg_card));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(chart, 10.0f, 10.0f), brush_.Get());
+    brush_->SetColor(argb_to_d2d(pal_.border));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(chart, 10.0f, 10.0f), brush_.Get(), 1.0f);
 
     if (snap.ping.history.size() >= 2) {
-        int max_p = 80;
-        for (int v : snap.ping.history) max_p = std::max(max_p, v + 20);
-        float inner_x = chart.left + 8.0f;
-        float inner_w = (chart.right - chart.left) - 16.0f;
-        float inner_y = chart.top + 10.0f;
-        float inner_h = (chart.bottom - chart.top) - 20.0f;
-
-        size_t n = snap.ping.history.size();
-        brush_->SetColor(argb_to_d2d(p_col));
-        for (size_t i = 0; i + 1 < n; ++i) {
-            float x0 = inner_x + inner_w * (static_cast<float>(i) / static_cast<float>(n - 1));
-            float x1 = inner_x + inner_w * (static_cast<float>(i + 1) / static_cast<float>(n - 1));
-            float y0 = inner_y + inner_h * (1.0f - std::clamp(static_cast<float>(snap.ping.history[i]) / max_p, 0.0f, 1.0f));
-            float y1 = inner_y + inner_h * (1.0f - std::clamp(static_cast<float>(snap.ping.history[i + 1]) / max_p, 0.0f, 1.0f));
-            dc->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1), brush_.Get(), 2.0f);
+        int actual_max = 0;
+        int scale_max = 100;
+        for (int v : snap.ping.history) {
+            actual_max = std::max(actual_max, v);
+            scale_max = std::max(scale_max, v + 18);
         }
+        const float inner_x = chart.left + 8.0f;
+        const float inner_w = (chart.right - chart.left) - 16.0f;
+        const float inner_y = chart.top + 18.0f;
+        const float base_y  = chart.bottom - 8.0f;
+        const float inner_h = base_y - inner_y;
+
+        // Subtle horizontal threshold line at 75ms
+        float y75 = base_y - inner_h * std::clamp(75.0f / static_cast<float>(scale_max), 0.0f, 1.0f);
+        brush_->SetColor(argb_to_d2d(0x18FFFFFF));
+        dc->DrawLine(D2D1::Point2F(chart.left + 6.0f, y75), D2D1::Point2F(chart.right - 6.0f, y75), brush_.Get(), 1.0f);
+
+        // Compute sample points
+        const size_t n = snap.ping.history.size();
+        std::vector<D2D1_POINT_2F> pts;
+        pts.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            float px = inner_x + inner_w * (static_cast<float>(i) / static_cast<float>(n - 1));
+            float norm = std::clamp(static_cast<float>(snap.ping.history[i]) / static_cast<float>(scale_max), 0.0f, 1.0f);
+            float py = base_y - inner_h * norm;
+            pts.push_back(D2D1::Point2F(px, py));
+        }
+
+        // Closed area polygon filled with vertical linear gradient
+        if (d2d_factory_) {
+            ComPtr<ID2D1PathGeometry> area_geo;
+            if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&area_geo)) && area_geo) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(area_geo->Open(&sink)) && sink) {
+                    sink->BeginFigure(D2D1::Point2F(pts.front().x, base_y), D2D1_FIGURE_BEGIN_FILLED);
+                    for (const auto& pt : pts) sink->AddLine(pt);
+                    sink->AddLine(D2D1::Point2F(pts.back().x, base_y));
+                    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    if (SUCCEEDED(sink->Close())) {
+                        D2D1_GRADIENT_STOP gstops[2] = {
+                            { 0.0f, argb_to_d2d(with_alpha(p_col, 0x52)) },
+                            { 1.0f, argb_to_d2d(with_alpha(p_col, 0x00)) }
+                        };
+                        ComPtr<ID2D1GradientStopCollection> sc;
+                        if (SUCCEEDED(dc->CreateGradientStopCollection(gstops, 2, &sc)) && sc) {
+                            ComPtr<ID2D1LinearGradientBrush> lbr;
+                            if (SUCCEEDED(dc->CreateLinearGradientBrush(
+                                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, inner_y), D2D1::Point2F(0.0f, base_y)),
+                                    sc.Get(), &lbr)) && lbr) {
+                                dc->FillGeometry(area_geo.Get(), lbr.Get());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Polyline curve on top (2.0f)
+            ComPtr<ID2D1PathGeometry> line_geo;
+            if (SUCCEEDED(d2d_factory_->CreatePathGeometry(&line_geo)) && line_geo) {
+                ComPtr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(line_geo->Open(&sink)) && sink) {
+                    sink->BeginFigure(pts.front(), D2D1_FIGURE_BEGIN_HOLLOW);
+                    for (size_t i = 1; i < pts.size(); ++i) sink->AddLine(pts[i]);
+                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                    if (SUCCEEDED(sink->Close())) {
+                        brush_->SetColor(argb_to_d2d(p_col));
+                        dc->DrawGeometry(line_geo.Get(), brush_.Get(), 2.0f);
+                    }
+                }
+            }
+        }
+
+        // Latest rightmost sample dot (3.2f)
+        const D2D1_POINT_2F& last_pt = pts.back();
+        brush_->SetColor(argb_to_d2d(p_col));
+        dc->FillEllipse(D2D1::Ellipse(last_pt, 3.2f, 3.2f), brush_.Get());
+
+        // Top-right muted mono label "max XXms"
+        std::string max_lbl = "max " + std::to_string(actual_max) + "ms";
+        draw_text(dc, max_lbl, D2D1::RectF(chart.left + 8.0f, chart.top + 3.0f, chart.right - 8.0f, chart.top + 17.0f),
+                  9.5f, false, true, pal_.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
     } else {
         std::string note = !snap.error_text.empty() ? snap.error_text
                          : (snap.in_voice ? "Ожидание телеметрии RTC..." : "Нет активного голосового подключения");
         draw_text(dc, note, chart, 11.0f, false, false, pal_.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
-    // Bottom action buttons: Авторизация Discord | Обновить
-    float by = h - 42.0f;
-    HitRect btn_rpc{ 14, by, (w - 36) * 0.58f, 30 };
-    bool h1 = btn_rpc.contains(hover_x_, hover_y_);
+    // Bottom Action Row (y = h - 42, h = 30, gap = 8)
+    const float by = h - 42.0f;
+    HitRect btn_auth{ 14.0f, by, w - 68.0f, 30.0f };
+    bool h1 = btn_auth.contains(hover_x_, hover_y_);
     brush_->SetColor(argb_to_d2d(h1 ? pal_.accent : pal_.accent_soft));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(btn_rpc.x, btn_rpc.y, btn_rpc.x + btn_rpc.w, btn_rpc.y + btn_rpc.h), 8, 8), brush_.Get());
+    dc->FillRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(btn_auth.x, btn_auth.y, btn_auth.x + btn_auth.w, btn_auth.y + btn_auth.h), 8.0f, 8.0f), brush_.Get());
+    brush_->SetColor(argb_to_d2d(pal_.accent_border));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(btn_auth.x, btn_auth.y, btn_auth.x + btn_auth.w, btn_auth.y + btn_auth.h), 8.0f, 8.0f), brush_.Get(), 1.0f);
     draw_text(dc, snap.oauth_logged_in ? "Аккаунт Discord..." : "Войти в Discord...",
-              D2D1::RectF(btn_rpc.x, btn_rpc.y, btn_rpc.x + btn_rpc.w, btn_rpc.y + btn_rpc.h),
-              11.5f, true, false, 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
-    actions_.push_back({ btn_rpc, [this] {
+              D2D1::RectF(btn_auth.x, btn_auth.y, btn_auth.x + btn_auth.w, btn_auth.y + btn_auth.h),
+              11.5f, true, false, h1 ? 0xFFFFFFFF : pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    actions_.push_back({ btn_auth, [this] {
         open_auth(anchor_, pal_);
     }});
 
-    HitRect btn_reauth{ btn_rpc.x + btn_rpc.w + 8, by, w - 14 - (btn_rpc.x + btn_rpc.w + 8), 30 };
+    HitRect btn_reauth{ btn_auth.x + btn_auth.w + 8.0f, by, 32.0f, 30.0f };
     bool h2 = btn_reauth.contains(hover_x_, hover_y_);
     brush_->SetColor(argb_to_d2d(h2 ? pal_.bg_hover : pal_.bg_elevated));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(btn_reauth.x, btn_reauth.y, btn_reauth.x + btn_reauth.w, btn_reauth.y + btn_reauth.h), 8, 8), brush_.Get());
-    draw_text(dc, "Обновить", D2D1::RectF(btn_reauth.x, btn_reauth.y, btn_reauth.x + btn_reauth.w, btn_reauth.y + btn_reauth.h),
-              11.0f, false, false, pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    dc->FillRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(btn_reauth.x, btn_reauth.y, btn_reauth.x + btn_reauth.w, btn_reauth.y + btn_reauth.h), 8.0f, 8.0f), brush_.Get());
+    brush_->SetColor(argb_to_d2d(h2 ? pal_.border_strong : pal_.border));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(btn_reauth.x, btn_reauth.y, btn_reauth.x + btn_reauth.w, btn_reauth.y + btn_reauth.h), 8.0f, 8.0f), brush_.Get(), 1.0f);
+    d2d_draw_refresh(dc, brush_.Get(), btn_reauth.x + 16.0f, btn_reauth.y + 15.0f, 14.0f,
+                     h2 ? pal_.text_primary : pal_.text_secondary);
     actions_.push_back({ btn_reauth, [this] {
         hub_.trigger_rpc_authorize();
     }});
@@ -1868,12 +2975,14 @@ void BubbleWindow::submit_auth_login() {
         }
     }
     if (cid.empty()) {
+        auth_tab_api_ = true;
         auth_validation_err_ = "Введите Client ID приложения Discord";
         auth_input_focused_ = true;
         auth_caret_blink_t0_ = monotonic_sec();
         float nw = width_dip_, nh = height_dip_;
         compute_bubble_size(nw, nh);
         position_window(nw, nh);
+        if (hwnd_) SetFocus(hwnd_);
         set_timer_interval(500);
         render();
         return;
@@ -1939,6 +3048,9 @@ bool BubbleWindow::handle_auth_keydown(WPARAM vk) {
     if (vk == VK_ESCAPE) {
         hide(false);
         return true;
+    }
+    if (!auth_tab_api_) {
+        return false;
     }
     if (vk == VK_RETURN) {
         submit_auth_login();
@@ -2041,7 +3153,7 @@ bool BubbleWindow::handle_auth_keydown(WPARAM vk) {
 }
 
 bool BubbleWindow::handle_auth_char(wchar_t ch) {
-    if (!auth_input_focused_) return false;
+    if (!auth_tab_api_ || !auth_input_focused_) return false;
     if (ch < 0x20 || ch == 0x7F) return false;
     if (ch < 0x21 || ch > 0x7E) return true; // Ignore spaces / non-ASCII for Client ID
 
@@ -2080,80 +3192,390 @@ void BubbleWindow::update_cursor_for_hover() {
 }
 
 void BubbleWindow::render_auth(ID2D1DeviceContext* dc, const DiscordSnapshot& snap, float w, float h) {
-    // Header: Title + OAuth2 PKCE pill + Close button
-    draw_text(dc, "Авторизация Discord", D2D1::RectF(14, 10, w - 122, 32), 13.5f, true, false, pal_.text_primary);
+    // Header: Title + Close button (22x22 vector X)
+    draw_text(dc, "Аккаунт Discord", D2D1::RectF(14.0f, 10.0f, w - 44.0f, 34.0f), 13.5f, true, false, pal_.text_primary);
 
-    brush_->SetColor(argb_to_d2d(pal_.accent_soft));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(w - 118, 12, w - 42, 30), 6, 6), brush_.Get());
-    draw_text(dc, "OAuth2 PKCE", D2D1::RectF(w - 118, 12, w - 42, 30), 9.5f, true, true, pal_.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
-
-    HitRect close_btn{ w - 34, 10, 22, 22 };
+    HitRect close_btn{ w - 36.0f, 11.0f, 22.0f, 22.0f };
     bool chov = close_btn.contains(hover_x_, hover_y_);
     brush_->SetColor(argb_to_d2d(chov ? pal_.red_soft : pal_.bg_elevated));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(close_btn.x, close_btn.y, close_btn.x + close_btn.w, close_btn.y + close_btn.h), 6, 6), brush_.Get());
-    draw_text(dc, "✕", D2D1::RectF(close_btn.x, close_btn.y, close_btn.x + close_btn.w, close_btn.y + close_btn.h),
-              10.5f, true, false, chov ? pal_.red : pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    dc->FillRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(close_btn.x, close_btn.y, close_btn.x + close_btn.w, close_btn.y + close_btn.h), 6.0f, 6.0f), brush_.Get());
+    brush_->SetColor(argb_to_d2d(chov ? pal_.red_border : pal_.border));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(close_btn.x, close_btn.y, close_btn.x + close_btn.w, close_btn.y + close_btn.h), 6.0f, 6.0f), brush_.Get(), 1.0f);
+    d2d_draw_close(dc, brush_.Get(), close_btn.x + 11.0f, close_btn.y + 11.0f, 11.0f,
+                   chov ? pal_.red : pal_.text_secondary);
     actions_.push_back({ close_btn, [this] { hide(false); } });
 
-    float y = 40.0f;
+    // Segmented Tab Bar (y = 40, h = 30)
+    const float inner_w = w - 28.0f;
+    D2D1_RECT_F seg_rc = D2D1::RectF(14.0f, 40.0f, w - 14.0f, 70.0f);
+    brush_->SetColor(argb_to_d2d(pal_.bg_input));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(seg_rc, 10.0f, 10.0f), brush_.Get());
+    brush_->SetColor(argb_to_d2d(pal_.border));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(seg_rc, 10.0f, 10.0f), brush_.Get(), 1.0f);
 
-    // Optional logged-in / bridge active status card
-    if (snap.oauth_logged_in || snap.bridge_connected) {
-        D2D1_RECT_F card = D2D1::RectF(14, y, w - 14, y + 34.0f);
-        brush_->SetColor(argb_to_d2d(pal_.bg_elevated));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(card, 8, 8), brush_.Get());
-        brush_->SetColor(argb_to_d2d(with_alpha(pal_.green, 0x66)));
-        dc->DrawRoundedRectangle(D2D1::RoundedRect(card, 8, 8), brush_.Get(), 1.0f);
+    const float tab_pad = 3.0f;
+    const float tab_w = (inner_w - tab_pad * 2.0f - 2.0f) * 0.5f;
+    HitRect tab_prof{ seg_rc.left + tab_pad, seg_rc.top + tab_pad, tab_w, 30.0f - tab_pad * 2.0f };
+    HitRect tab_api{ tab_prof.x + tab_w + 2.0f, seg_rc.top + tab_pad, tab_w, 30.0f - tab_pad * 2.0f };
+    bool tp_hov = tab_prof.contains(hover_x_, hover_y_);
+    bool ta_hov = tab_api.contains(hover_x_, hover_y_);
 
-        brush_->SetColor(argb_to_d2d(pal_.green));
-        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(card.left + 12.0f, (card.top + card.bottom) * 0.5f), 4.0f, 4.0f), brush_.Get());
-
-        std::string who;
-        if (snap.bridge_connected) {
-            who = snap.self_username.empty() ? "Vencord Bridge активен" : ("@" + snap.self_username + " · Bridge");
-        } else {
-            who = snap.self_username.empty() ? "Вход выполнен" : ("Аккаунт: @" + snap.self_username);
+    auto switch_auth_tab = [this](bool to_api) {
+        if (auth_tab_api_ == to_api) return;
+        auth_tab_api_ = to_api;
+        auth_status_menu_open_ = false;
+        auth_input_focused_ = to_api;
+        auth_select_all_ = false;
+        auth_caret_blink_t0_ = monotonic_sec();
+        float nw = width_dip_, nh = height_dip_;
+        compute_bubble_size(nw, nh);
+        position_window(nw, nh);
+        if (to_api && hwnd_) {
+            SetFocus(hwnd_);
+            set_timer_interval(500);
+        } else if (!to_api && anim_t_ >= 1.0f && auth_copied_until_sec_ <= 0.0) {
+            stop_anim_timer();
         }
-        float text_right = snap.oauth_logged_in ? (card.right - 76.0f) : (card.right - 10.0f);
-        draw_text(dc, who, D2D1::RectF(card.left + 22.0f, card.top, text_right, card.bottom),
-                  11.5f, true, false, pal_.text_primary);
+        render();
+    };
 
+    if (!auth_tab_api_) {
+        brush_->SetColor(argb_to_d2d(pal_.bg_header));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(tab_prof.x, tab_prof.y, tab_prof.x + tab_prof.w, tab_prof.y + tab_prof.h), 7.0f, 7.0f), brush_.Get());
+        brush_->SetColor(argb_to_d2d(pal_.border));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(tab_prof.x, tab_prof.y, tab_prof.x + tab_prof.w, tab_prof.y + tab_prof.h), 7.0f, 7.0f), brush_.Get(), 1.0f);
+    } else if (tp_hov) {
+        brush_->SetColor(argb_to_d2d(with_alpha(pal_.bg_hover, 0x70)));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(tab_prof.x, tab_prof.y, tab_prof.x + tab_prof.w, tab_prof.y + tab_prof.h), 7.0f, 7.0f), brush_.Get());
+    }
+    draw_text(dc, "Профиль", D2D1::RectF(tab_prof.x, tab_prof.y, tab_prof.x + tab_prof.w, tab_prof.y + tab_prof.h),
+              11.0f, !auth_tab_api_, false, !auth_tab_api_ ? pal_.text_primary : pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    actions_.push_back({ tab_prof, [switch_auth_tab] { switch_auth_tab(false); } });
+
+    if (auth_tab_api_) {
+        brush_->SetColor(argb_to_d2d(pal_.bg_header));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(tab_api.x, tab_api.y, tab_api.x + tab_api.w, tab_api.y + tab_api.h), 7.0f, 7.0f), brush_.Get());
+        brush_->SetColor(argb_to_d2d(pal_.border));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(tab_api.x, tab_api.y, tab_api.x + tab_api.w, tab_api.y + tab_api.h), 7.0f, 7.0f), brush_.Get(), 1.0f);
+    } else if (ta_hov) {
+        brush_->SetColor(argb_to_d2d(with_alpha(pal_.bg_hover, 0x70)));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(tab_api.x, tab_api.y, tab_api.x + tab_api.w, tab_api.y + tab_api.h), 7.0f, 7.0f), brush_.Get());
+    }
+    draw_text(dc, "Настройка API", D2D1::RectF(tab_api.x, tab_api.y, tab_api.x + tab_api.w, tab_api.y + tab_api.h),
+              11.0f, auth_tab_api_, false, auth_tab_api_ ? pal_.text_primary : pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    actions_.push_back({ tab_api, [switch_auth_tab] { switch_auth_tab(true); } });
+
+    float y = 80.0f;
+
+    if (!auth_tab_api_) {
+        // ==================== TAB 1: ПРОФИЛЬ ====================
+        // Profile Card (h = 68)
+        D2D1_RECT_F pcard = D2D1::RectF(14.0f, y, w - 14.0f, y + 68.0f);
+        brush_->SetColor(argb_to_d2d(pal_.bg_card));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(pcard, 12.0f, 12.0f), brush_.Get());
+        brush_->SetColor(argb_to_d2d(pal_.border));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(pcard, 12.0f, 12.0f), brush_.Get(), 1.0f);
+
+        // Left 40px circular avatar (r = 20) — clickable to toggle Discord status menu!
+        float av_cx = pcard.left + 32.0f;
+        float av_cy = pcard.top + 34.0f;
+        const float av_r = 20.0f;
+        const std::string cur_status = snap.self_status.empty() ? "online" : snap.self_status;
+        const uint32_t st_col = status_accent_color(cur_status, pal_);
+        HitRect av_btn{ av_cx - av_r - 3.0f, av_cy - av_r - 3.0f, (av_r + 3.0f) * 2.0f, (av_r + 3.0f) * 2.0f };
+        bool av_hov = av_btn.contains(hover_x_, hover_y_);
+
+        auto av_bmp = !snap.self_avatar_url.empty() ? hub_.avatars().get_or_fetch(snap.self_avatar_url) : nullptr;
+        bool drew_av = false;
+        if (av_bmp) {
+            if (CachedD2DBitmap* cached = get_or_upload_bitmap(dc, av_bmp->cache_key, av_bmp->bgra.data(), av_bmp->width, av_bmp->height)) {
+                if (cached->brush) {
+                    float sx = (av_r * 2.0f) / static_cast<float>(av_bmp->width);
+                    float sy = (av_r * 2.0f) / static_cast<float>(av_bmp->height);
+                    cached->brush->SetTransform(
+                        D2D1::Matrix3x2F::Scale(sx, sy) *
+                        D2D1::Matrix3x2F::Translation(av_cx - av_r, av_cy - av_r));
+                    dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(av_cx, av_cy), av_r, av_r), cached->brush.Get());
+                    drew_av = true;
+                }
+            }
+        }
+        if (!drew_av) {
+            brush_->SetColor(argb_to_d2d(pal_.accent));
+            dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(av_cx, av_cy), av_r, av_r), brush_.Get());
+            std::string initial = "Г";
+            if (!snap.self_username.empty()) {
+                initial = utf8_first_char(snap.self_username);
+                if (initial.size() == 1 && initial[0] >= 'a' && initial[0] <= 'z') {
+                    initial[0] = static_cast<char>(initial[0] - 'a' + 'A');
+                }
+            }
+            draw_text(dc, initial, D2D1::RectF(av_cx - av_r, av_cy - av_r, av_cx + av_r, av_cy + av_r),
+                      16.0f, true, false, 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+
+        // Hover / open ring around avatar
+        if (av_hov || auth_status_menu_open_) {
+            brush_->SetColor(argb_to_d2d(auth_status_menu_open_ ? pal_.accent : pal_.border_strong));
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(av_cx, av_cy), av_r + 2.2f, av_r + 2.2f), brush_.Get(), 1.8f);
+        } else {
+            brush_->SetColor(argb_to_d2d(with_alpha(st_col, 0x88)));
+            dc->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(av_cx, av_cy), av_r + 1.5f, av_r + 1.5f), brush_.Get(), 1.4f);
+        }
+
+        // Authentic Discord status badge at bottom-right of avatar
+        const float badge_cx = av_cx + av_r * 0.70f;
+        const float badge_cy = av_cy + av_r * 0.70f;
+        brush_->SetColor(argb_to_d2d(pal_.bg_card));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(badge_cx, badge_cy), 7.6f, 7.6f), brush_.Get());
+        d2d_draw_status_badge(dc, brush_.Get(), badge_cx, badge_cy, 5.4f, cur_status, pal_.bg_card, pal_);
+
+        actions_.push_back({ av_btn, [this] {
+            auth_status_menu_open_ = !auth_status_menu_open_;
+            float nw = width_dip_, nh = height_dip_;
+            compute_bubble_size(nw, nh);
+            position_window(nw, nh);
+            render();
+        }});
+
+        // Right text block: display name + @username & status + horizontal status chips
+        float tx = pcard.left + 64.0f;
+        std::string disp_name = !snap.self_username.empty() ? snap.self_username : "Гость";
+        draw_text(dc, disp_name, D2D1::RectF(tx, pcard.top + 8.0f, pcard.right - 96.0f, pcard.top + 26.0f),
+                  13.0f, true, false, pal_.text_primary);
+
+        // Right-aligned live status label (also clickable to open status selector)
+        HitRect st_lbl_btn{ pcard.right - 96.0f, pcard.top + 8.0f, 86.0f, 18.0f };
+        bool sl_hov = st_lbl_btn.contains(hover_x_, hover_y_);
+        draw_text(dc, status_display_label(cur_status),
+                  D2D1::RectF(st_lbl_btn.x, st_lbl_btn.y, st_lbl_btn.x + st_lbl_btn.w, st_lbl_btn.y + st_lbl_btn.h),
+                  9.8f, sl_hov || auth_status_menu_open_, false, sl_hov ? pal_.text_primary : st_col, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        actions_.push_back({ st_lbl_btn, [this] {
+            auth_status_menu_open_ = !auth_status_menu_open_;
+            float nw = width_dip_, nh = height_dip_;
+            compute_bubble_size(nw, nh);
+            position_window(nw, nh);
+            render();
+        }});
+
+        std::string sub_line = !snap.self_username.empty()
+            ? ("@" + snap.self_username)
+            : (snap.discord_running ? "Discord запущен" : "Discord не запущен");
+        draw_text(dc, sub_line, D2D1::RectF(tx, pcard.top + 25.0f, pcard.right - 12.0f, pcard.top + 40.0f),
+                  10.5f, false, true, pal_.text_secondary);
+
+        // Horizontal status chips
+        float chip_x = tx;
+        float chip_y = pcard.top + 43.0f;
+        auto draw_status_chip = [&](const std::string& lbl, float cw, uint32_t bg, uint32_t brd, uint32_t fg) {
+            D2D1_RECT_F crc = D2D1::RectF(chip_x, chip_y, chip_x + cw, chip_y + 17.0f);
+            brush_->SetColor(argb_to_d2d(bg));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(crc, 5.0f, 5.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(brd));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(crc, 5.0f, 5.0f), brush_.Get(), 1.0f);
+            draw_text(dc, lbl, crc, 8.8f, true, true, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+            chip_x += cw + 6.0f;
+        };
+
+        if (snap.bridge_connected) {
+            draw_status_chip("BRIDGE OK", 68.0f, pal_.green_soft, pal_.green_border, pal_.green);
+        }
+        if (snap.rpc_connected) {
+            draw_status_chip("RPC READY", 68.0f, pal_.accent_soft, pal_.accent_border, pal_.accent_text);
+        }
+        if (!snap.bridge_connected && !snap.rpc_connected) {
+            if (snap.wasapi_available) {
+                draw_status_chip("WASAPI", 54.0f, pal_.amber_soft, with_alpha(pal_.amber, 0x55), pal_.amber);
+            } else {
+                draw_status_chip("OFFLINE", 56.0f, pal_.bg_elevated, pal_.border, pal_.text_muted);
+            }
+        }
+
+        y += 76.0f;
+
+        // Expandable Discord Status Selector Card (opened by clicking user avatar)
+        if (auth_status_menu_open_) {
+            struct StatusOpt {
+                const char* id;
+                const char* title;
+                const char* hint;
+            };
+            static constexpr StatusOpt kStatuses[4] = {
+                { "online",    "В сети",        "Доступен" },
+                { "idle",      "Нет на месте",  "Отошёл" },
+                { "dnd",       "Не беспокоить", "Без уведомлений" },
+                { "invisible", "Невидимка",     "Отображаться оффлайн" }
+            };
+
+            const float menu_h = 132.0f;
+            D2D1_RECT_F mcard = D2D1::RectF(14.0f, y, w - 14.0f, y + menu_h);
+            brush_->SetColor(argb_to_d2d(pal_.bg_input));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(mcard, 11.0f, 11.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(pal_.border_strong));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(mcard, 11.0f, 11.0f), brush_.Get(), 1.0f);
+
+            const float row_h = 29.0f;
+            float ry = mcard.top + 6.0f;
+            for (const auto& opt : kStatuses) {
+                bool is_cur = (cur_status == opt.id);
+                HitRect rrc{ mcard.left + 6.0f, ry, (mcard.right - mcard.left) - 12.0f, row_h };
+                bool rhov = rrc.contains(hover_x_, hover_y_);
+                uint32_t rbg = is_cur ? pal_.bg_header : (rhov ? pal_.bg_hover : 0x00000000u);
+                if (((rbg >> 24) & 0xFFu) > 0u) {
+                    brush_->SetColor(argb_to_d2d(rbg));
+                    dc->FillRoundedRectangle(D2D1::RoundedRect(
+                        D2D1::RectF(rrc.x, rrc.y, rrc.x + rrc.w, rrc.y + rrc.h), 7.0f, 7.0f), brush_.Get());
+                }
+                if (is_cur) {
+                    brush_->SetColor(argb_to_d2d(with_alpha(status_accent_color(opt.id, pal_), 0x66)));
+                    dc->DrawRoundedRectangle(D2D1::RoundedRect(
+                        D2D1::RectF(rrc.x, rrc.y, rrc.x + rrc.w, rrc.y + rrc.h), 7.0f, 7.0f), brush_.Get(), 1.0f);
+                }
+
+                uint32_t cut_bg = is_cur ? pal_.bg_header : (rhov ? pal_.bg_hover : pal_.bg_input);
+                d2d_draw_status_badge(dc, brush_.Get(), rrc.x + 14.0f, rrc.y + row_h * 0.5f, 5.2f, opt.id, cut_bg, pal_);
+
+                draw_text(dc, opt.title, D2D1::RectF(rrc.x + 28.0f, rrc.y, rrc.x + 150.0f, rrc.y + row_h),
+                          11.2f, is_cur, false, is_cur ? pal_.text_primary : pal_.text_secondary);
+
+                if (is_cur) {
+                    draw_text(dc, "✓", D2D1::RectF(rrc.x + rrc.w - 24.0f, rrc.y, rrc.x + rrc.w - 6.0f, rrc.y + row_h),
+                              11.5f, true, false, status_accent_color(opt.id, pal_), DWRITE_TEXT_ALIGNMENT_CENTER);
+                } else {
+                    draw_text(dc, opt.hint, D2D1::RectF(rrc.x + 148.0f, rrc.y, rrc.x + rrc.w - 8.0f, rrc.y + row_h),
+                              9.5f, false, false, pal_.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                }
+
+                std::string chosen_id = opt.id;
+                actions_.push_back({ rrc, [this, chosen_id] {
+                    hub_.set_user_status(chosen_id);
+                    auth_status_menu_open_ = false;
+                    float nw = width_dip_, nh = height_dip_;
+                    compute_bubble_size(nw, nh);
+                    position_window(nw, nh);
+                    render();
+                }});
+                ry += row_h + 1.5f;
+            }
+            y += menu_h + 8.0f;
+        }
+
+        // 2-Column Bento Status Grid (gap = 8px, h = 52)
+        float col_w = (inner_w - 8.0f) * 0.5f;
+        D2D1_RECT_F left_bento  = D2D1::RectF(14.0f, y, 14.0f + col_w, y + 52.0f);
+        D2D1_RECT_F right_bento = D2D1::RectF(14.0f + col_w + 8.0f, y, w - 14.0f, y + 52.0f);
+
+        brush_->SetColor(argb_to_d2d(pal_.bg_card));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(left_bento, 9.0f, 9.0f), brush_.Get());
+        dc->FillRoundedRectangle(D2D1::RoundedRect(right_bento, 9.0f, 9.0f), brush_.Get());
+        brush_->SetColor(argb_to_d2d(pal_.border));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(left_bento, 9.0f, 9.0f), brush_.Get(), 1.0f);
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(right_bento, 9.0f, 9.0f), brush_.Get(), 1.0f);
+
+        std::string tr_val = snap.bridge_connected ? "Local Bridge"
+                           : (snap.rpc_connected ? "Local RPC"
+                           : (snap.wasapi_available ? "WASAPI" : "Отключён"));
+        uint32_t tr_col = (snap.bridge_connected || snap.rpc_connected) ? pal_.green
+                        : (snap.wasapi_available ? pal_.amber : pal_.text_muted);
+
+        draw_text(dc, "Транспорт", D2D1::RectF(left_bento.left + 10.0f, left_bento.top + 7.0f, left_bento.right - 10.0f, left_bento.top + 22.0f),
+                  9.8f, false, false, pal_.text_muted);
+        draw_text(dc, tr_val, D2D1::RectF(left_bento.left + 10.0f, left_bento.top + 24.0f, left_bento.right - 10.0f, left_bento.bottom - 6.0f),
+                  12.0f, true, false, tr_col);
+
+        draw_text(dc, "Права RPC", D2D1::RectF(right_bento.left + 10.0f, right_bento.top + 7.0f, right_bento.right - 10.0f, right_bento.top + 22.0f),
+                  9.8f, false, false, pal_.text_muted);
+        draw_text(dc, auth_rpc_scopes_ ? "Голос + Каналы" : "Базовые",
+                  D2D1::RectF(right_bento.left + 10.0f, right_bento.top + 24.0f, right_bento.right - 10.0f, right_bento.bottom - 6.0f),
+                  12.0f, true, false, pal_.text_primary);
+
+        // Bottom 2-Button Row (h = 32, gap = 8px)
+        const float by = h - 46.0f;
         if (snap.oauth_logged_in) {
-            HitRect out_btn{ card.right - 68.0f, card.top + 5.0f, 62.0f, 24.0f };
-            bool ohov = out_btn.contains(hover_x_, hover_y_);
-            brush_->SetColor(argb_to_d2d(ohov ? pal_.red : pal_.red_soft));
-            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(out_btn.x, out_btn.y, out_btn.x + out_btn.w, out_btn.y + out_btn.h), 6, 6), brush_.Get());
+            float lw = (inner_w - 8.0f) * 0.58f;
+            HitRect ref_btn{ 14.0f, by, lw, 32.0f };
+            bool rh = ref_btn.contains(hover_x_, hover_y_);
+            brush_->SetColor(argb_to_d2d(rh ? pal_.bg_hover : pal_.bg_elevated));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(ref_btn.x, ref_btn.y, ref_btn.x + ref_btn.w, ref_btn.y + ref_btn.h), 8.0f, 8.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(rh ? pal_.border_strong : pal_.border));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(ref_btn.x, ref_btn.y, ref_btn.x + ref_btn.w, ref_btn.y + ref_btn.h), 8.0f, 8.0f), brush_.Get(), 1.0f);
+            draw_text(dc, "Обновить токен", D2D1::RectF(ref_btn.x, ref_btn.y, ref_btn.x + ref_btn.w, ref_btn.y + ref_btn.h),
+                      11.0f, true, false, pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
+            actions_.push_back({ ref_btn, [this] {
+                hub_.trigger_rpc_authorize();
+            }});
+
+            HitRect out_btn{ ref_btn.x + ref_btn.w + 8.0f, by, w - 14.0f - (ref_btn.x + ref_btn.w + 8.0f), 32.0f };
+            bool oh = out_btn.contains(hover_x_, hover_y_);
+            brush_->SetColor(argb_to_d2d(oh ? pal_.red_dark : pal_.red_soft));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(out_btn.x, out_btn.y, out_btn.x + out_btn.w, out_btn.y + out_btn.h), 8.0f, 8.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(pal_.red_border));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(out_btn.x, out_btn.y, out_btn.x + out_btn.w, out_btn.y + out_btn.h), 8.0f, 8.0f), brush_.Get(), 1.0f);
             draw_text(dc, "Выйти", D2D1::RectF(out_btn.x, out_btn.y, out_btn.x + out_btn.w, out_btn.y + out_btn.h),
-                      10.5f, true, false, ohov ? 0xFFFFFFFF : pal_.red, DWRITE_TEXT_ALIGNMENT_CENTER);
+                      11.0f, true, false, oh ? 0xFFFFFFFF : pal_.red, DWRITE_TEXT_ALIGNMENT_CENTER);
             actions_.push_back({ out_btn, [this] {
                 hub_.logout_discord();
                 hide(false);
             }});
+        } else {
+            float lw = (inner_w - 8.0f) * 0.44f;
+            HitRect cfg_btn{ 14.0f, by, lw, 32.0f };
+            bool ch = cfg_btn.contains(hover_x_, hover_y_);
+            brush_->SetColor(argb_to_d2d(ch ? pal_.bg_hover : pal_.bg_elevated));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(cfg_btn.x, cfg_btn.y, cfg_btn.x + cfg_btn.w, cfg_btn.y + cfg_btn.h), 8.0f, 8.0f), brush_.Get());
+            brush_->SetColor(argb_to_d2d(ch ? pal_.border_strong : pal_.border));
+            dc->DrawRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(cfg_btn.x, cfg_btn.y, cfg_btn.x + cfg_btn.w, cfg_btn.y + cfg_btn.h), 8.0f, 8.0f), brush_.Get(), 1.0f);
+            draw_text(dc, "Настроить API", D2D1::RectF(cfg_btn.x, cfg_btn.y, cfg_btn.x + cfg_btn.w, cfg_btn.y + cfg_btn.h),
+                      11.0f, true, false, pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
+            actions_.push_back({ cfg_btn, [switch_auth_tab] {
+                switch_auth_tab(true);
+            }});
+
+            HitRect login_btn{ cfg_btn.x + cfg_btn.w + 8.0f, by, w - 14.0f - (cfg_btn.x + cfg_btn.w + 8.0f), 32.0f };
+            bool lh = login_btn.contains(hover_x_, hover_y_);
+            brush_->SetColor(argb_to_d2d(lh ? pal_.accent_hover : pal_.accent));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(login_btn.x, login_btn.y, login_btn.x + login_btn.w, login_btn.y + login_btn.h), 8.0f, 8.0f), brush_.Get());
+            draw_text(dc, "Войти через Discord", D2D1::RectF(login_btn.x, login_btn.y, login_btn.x + login_btn.w, login_btn.y + login_btn.h),
+                      11.2f, true, false, 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
+            actions_.push_back({ login_btn, [this, switch_auth_tab] {
+                if (!auth_client_id_.empty()) submit_auth_login();
+                else switch_auth_tab(true);
+            }});
         }
-        y += 42.0f;
+        return;
     }
 
-    // Short 2-line instruction
-    draw_text(dc, "Укажите Client ID (OAuth2 → Public Client) без Client Secret.\nНажмите «Войти через Discord» — браузер выполнит вход в 1 клик.",
-              D2D1::RectF(14, y, w - 14, y + 32.0f), 10.5f, false, false, pal_.text_secondary,
-              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    y += 38.0f;
-
-    // Client ID label + input box + 1-click Paste button
-    draw_text(dc, "Client ID приложения Discord", D2D1::RectF(14, y, w - 14, y + 16.0f),
+    // ==================== TAB 2: НАСТРОЙКА API ====================
+    // Client ID label + recessed input box + Paste button
+    draw_text(dc, "Client ID приложения Discord", D2D1::RectF(14.0f, y, w - 14.0f, y + 16.0f),
               10.5f, true, false, pal_.text_secondary);
     y += 19.0f;
 
     const float paste_w = 78.0f;
     const float field_h = 32.0f;
-    auth_input_rect_ = { 14.0f, y, w - 28.0f - paste_w - 6.0f, field_h };
+    auth_input_rect_ = { 14.0f, y, inner_w - paste_w - 6.0f, field_h };
     hover_rects_.push_back(auth_input_rect_);
 
     bool in_hov = auth_input_rect_.contains(hover_x_, hover_y_);
-    brush_->SetColor(argb_to_d2d(pal_.bg_elevated));
+    brush_->SetColor(argb_to_d2d(pal_.bg_input));
     dc->FillRoundedRectangle(D2D1::RoundedRect(
         D2D1::RectF(auth_input_rect_.x, auth_input_rect_.y, auth_input_rect_.x + auth_input_rect_.w, auth_input_rect_.y + auth_input_rect_.h),
-        8, 8), brush_.Get());
+        8.0f, 8.0f), brush_.Get());
 
     uint32_t in_brd = !auth_validation_err_.empty() ? pal_.red
                     : (auth_input_focused_ ? pal_.accent : (in_hov ? pal_.border_strong : pal_.border));
@@ -2161,7 +3583,7 @@ void BubbleWindow::render_auth(ID2D1DeviceContext* dc, const DiscordSnapshot& sn
     dc->DrawRoundedRectangle(D2D1::RoundedRect(
         D2D1::RectF(auth_input_rect_.x + 0.5f, auth_input_rect_.y + 0.5f,
                     auth_input_rect_.x + auth_input_rect_.w - 0.5f, auth_input_rect_.y + auth_input_rect_.h - 0.5f),
-        8, 8), brush_.Get(), auth_input_focused_ ? 1.5f : 1.0f);
+        8.0f, 8.0f), brush_.Get(), auth_input_focused_ ? 1.5f : 1.0f);
 
     // Text / placeholder / selection / caret inside Client ID input
     const float pad_x = 9.0f;
@@ -2189,7 +3611,7 @@ void BubbleWindow::render_auth(ID2D1DeviceContext* dc, const DiscordSnapshot& sn
             brush_->SetColor(argb_to_d2d(with_alpha(pal_.accent, 0x66)));
             dc->FillRoundedRectangle(D2D1::RoundedRect(
                 D2D1::RectF(sx0 - 1.0f, auth_input_rect_.y + 6.0f, sx0 + full_w + 1.0f, auth_input_rect_.y + field_h - 6.0f),
-                3, 3), brush_.Get());
+                3.0f, 3.0f), brush_.Get());
         }
         draw_text(dc, auth_client_id_,
                   D2D1::RectF(auth_text_origin_x_ - auth_text_scroll_x_, auth_input_rect_.y,
@@ -2209,67 +3631,74 @@ void BubbleWindow::render_auth(ID2D1DeviceContext* dc, const DiscordSnapshot& sn
     }
     dc->PopAxisAlignedClip();
 
-    // 1-click Paste button next to Client ID box
+    // 1-click Paste button
     HitRect paste_btn{ auth_input_rect_.x + auth_input_rect_.w + 6.0f, y, paste_w, field_h };
     bool phov = paste_btn.contains(hover_x_, hover_y_);
     brush_->SetColor(argb_to_d2d(phov ? pal_.bg_hover : pal_.bg_elevated));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(paste_btn.x, paste_btn.y, paste_btn.x + paste_btn.w, paste_btn.y + paste_btn.h), 8, 8), brush_.Get());
+    dc->FillRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(paste_btn.x, paste_btn.y, paste_btn.x + paste_btn.w, paste_btn.y + paste_btn.h), 8.0f, 8.0f), brush_.Get());
     brush_->SetColor(argb_to_d2d(phov ? pal_.border_strong : pal_.border));
-    dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(paste_btn.x + 0.5f, paste_btn.y + 0.5f, paste_btn.x + paste_btn.w - 0.5f, paste_btn.y + paste_btn.h - 0.5f), 8, 8), brush_.Get(), 1.0f);
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(paste_btn.x + 0.5f, paste_btn.y + 0.5f, paste_btn.x + paste_btn.w - 0.5f, paste_btn.y + paste_btn.h - 0.5f),
+        8.0f, 8.0f), brush_.Get(), 1.0f);
     draw_text(dc, "Вставить", D2D1::RectF(paste_btn.x, paste_btn.y, paste_btn.x + paste_btn.w, paste_btn.y + paste_btn.h),
               11.0f, true, false, pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
     actions_.push_back({ paste_btn, [this] {
         auth_select_all_ = !auth_client_id_.empty();
         auth_paste_clipboard();
     }});
-    y += field_h + 12.0f;
+    y += field_h + 10.0f;
 
-    // Redirect URI row + Copy button
-    draw_text(dc, "Redirect URI (добавьте в OAuth2 → Redirects)", D2D1::RectF(14, y, w - 14, y + 16.0f),
+    // Redirect URI row + "Копир." button (2s green "✓ Скопир." confirmation)
+    draw_text(dc, "Redirect URI (OAuth2 → Redirects)", D2D1::RectF(14.0f, y, w - 14.0f, y + 16.0f),
               10.5f, true, false, pal_.text_secondary);
     y += 19.0f;
 
-    const float copy_w = 104.0f;
+    const float copy_w = 82.0f;
     const float uri_h = 28.0f;
     D2D1_RECT_F uri_rc = D2D1::RectF(14.0f, y, w - 14.0f - copy_w - 6.0f, y + uri_h);
-    brush_->SetColor(argb_to_d2d(with_alpha(pal_.bg_elevated, 0xCC)));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(uri_rc, 7, 7), brush_.Get());
+    brush_->SetColor(argb_to_d2d(pal_.bg_input));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(uri_rc, 7.0f, 7.0f), brush_.Get());
     brush_->SetColor(argb_to_d2d(pal_.border));
-    dc->DrawRoundedRectangle(D2D1::RoundedRect(uri_rc, 7, 7), brush_.Get(), 1.0f);
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(uri_rc, 7.0f, 7.0f), brush_.Get(), 1.0f);
     draw_text(dc, OAuthPkceClient::kRedirectUri,
               D2D1::RectF(uri_rc.left + 8.0f, uri_rc.top, uri_rc.right - 6.0f, uri_rc.bottom),
-              10.5f, false, true, pal_.text_secondary);
+              10.2f, false, true, pal_.text_secondary);
 
     bool copied_now = (auth_copied_until_sec_ > monotonic_sec());
     HitRect copy_btn{ uri_rc.right + 6.0f, y, copy_w, uri_h };
     bool cpy_hov = copy_btn.contains(hover_x_, hover_y_);
     brush_->SetColor(argb_to_d2d(copied_now ? pal_.green_soft : (cpy_hov ? pal_.bg_hover : pal_.bg_elevated)));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(copy_btn.x, copy_btn.y, copy_btn.x + copy_btn.w, copy_btn.y + copy_btn.h), 7, 7), brush_.Get());
-    brush_->SetColor(argb_to_d2d(copied_now ? pal_.green : (cpy_hov ? pal_.border_strong : pal_.border)));
-    dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(copy_btn.x + 0.5f, copy_btn.y + 0.5f, copy_btn.x + copy_btn.w - 0.5f, copy_btn.y + copy_btn.h - 0.5f), 7, 7), brush_.Get(), 1.0f);
-    draw_text(dc, copied_now ? "Скопировано ✓" : "Копировать",
+    dc->FillRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(copy_btn.x, copy_btn.y, copy_btn.x + copy_btn.w, copy_btn.y + copy_btn.h), 7.0f, 7.0f), brush_.Get());
+    brush_->SetColor(argb_to_d2d(copied_now ? pal_.green_border : (cpy_hov ? pal_.border_strong : pal_.border)));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(copy_btn.x + 0.5f, copy_btn.y + 0.5f, copy_btn.x + copy_btn.w - 0.5f, copy_btn.y + copy_btn.h - 0.5f),
+        7.0f, 7.0f), brush_.Get(), 1.0f);
+    draw_text(dc, copied_now ? "✓ Скопир." : "Копир.",
               D2D1::RectF(copy_btn.x, copy_btn.y, copy_btn.x + copy_btn.w, copy_btn.y + copy_btn.h),
-              10.5f, true, false, copied_now ? pal_.green : pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
+              10.2f, true, false, copied_now ? pal_.green : pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
     actions_.push_back({ copy_btn, [this] {
         auth_copy_clipboard(OAuthPkceClient::kRedirectUri);
         auth_copied_until_sec_ = monotonic_sec() + 2.0;
         set_timer_interval(250);
         render();
     }});
-    y += uri_h + 12.0f;
+    y += uri_h + 10.0f;
 
     // Checkbox: Request RPC voice scopes
-    HitRect chk_row{ 14.0f, y, w - 28.0f, 24.0f };
+    HitRect chk_row{ 14.0f, y, inner_w, 24.0f };
     bool chk_hov = chk_row.contains(hover_x_, hover_y_);
     if (chk_hov) {
-        brush_->SetColor(argb_to_d2d(with_alpha(pal_.bg_hover, 0x90)));
-        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(chk_row.x - 4.0f, chk_row.y, chk_row.x + chk_row.w + 4.0f, chk_row.y + chk_row.h), 6, 6), brush_.Get());
+        brush_->SetColor(argb_to_d2d(with_alpha(pal_.bg_hover, 0x80)));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(
+            D2D1::RectF(chk_row.x - 4.0f, chk_row.y, chk_row.x + chk_row.w + 4.0f, chk_row.y + chk_row.h), 6.0f, 6.0f), brush_.Get());
     }
     D2D1_RECT_F box = D2D1::RectF(chk_row.x, chk_row.y + 4.0f, chk_row.x + 16.0f, chk_row.y + 20.0f);
-    brush_->SetColor(argb_to_d2d(auth_rpc_scopes_ ? pal_.accent : pal_.bg_elevated));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(box, 4, 4), brush_.Get());
+    brush_->SetColor(argb_to_d2d(auth_rpc_scopes_ ? pal_.accent : pal_.bg_card));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(box, 4.0f, 4.0f), brush_.Get());
     brush_->SetColor(argb_to_d2d(auth_rpc_scopes_ ? pal_.accent : pal_.border_strong));
-    dc->DrawRoundedRectangle(D2D1::RoundedRect(box, 4, 4), brush_.Get(), 1.1f);
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(box, 4.0f, 4.0f), brush_.Get(), 1.1f);
     if (auth_rpc_scopes_) {
         brush_->SetColor(argb_to_d2d(0xFFFFFFFF));
         dc->DrawLine(D2D1::Point2F(box.left + 3.5f, box.top + 8.3f), D2D1::Point2F(box.left + 6.8f, box.top + 11.6f), brush_.Get(), 1.8f);
@@ -2282,23 +3711,31 @@ void BubbleWindow::render_auth(ID2D1DeviceContext* dc, const DiscordSnapshot& sn
         auth_rpc_scopes_ = !auth_rpc_scopes_;
         render();
     }});
-    y += 28.0f;
+    y += 26.0f;
+
+    // Compact hint
+    draw_text(dc, "Public Client (PKCE), Client Secret не требуется.",
+              D2D1::RectF(14.0f, y, w - 14.0f, y + 16.0f), 9.8f, false, false, pal_.text_muted);
+    y += 18.0f;
 
     // Inline validation error (if any)
     if (!auth_validation_err_.empty()) {
-        draw_text(dc, auth_validation_err_, D2D1::RectF(14, y, w - 14, y + 18.0f),
+        draw_text(dc, auth_validation_err_, D2D1::RectF(14.0f, y, w - 14.0f, y + 18.0f),
                   10.5f, true, false, pal_.red);
     }
 
-    // Bottom buttons: Developer Portal | Войти через Discord
-    float by = h - 44.0f;
-    HitRect portal_btn{ 14.0f, by, 146.0f, 32.0f };
+    // Bottom buttons: Dev Portal ↗ | Сохранить и войти
+    const float by = h - 46.0f;
+    HitRect portal_btn{ 14.0f, by, 126.0f, 32.0f };
     bool bh1 = portal_btn.contains(hover_x_, hover_y_);
     brush_->SetColor(argb_to_d2d(bh1 ? pal_.bg_hover : pal_.bg_elevated));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(portal_btn.x, portal_btn.y, portal_btn.x + portal_btn.w, portal_btn.y + portal_btn.h), 8, 8), brush_.Get());
+    dc->FillRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(portal_btn.x, portal_btn.y, portal_btn.x + portal_btn.w, portal_btn.y + portal_btn.h), 8.0f, 8.0f), brush_.Get());
     brush_->SetColor(argb_to_d2d(bh1 ? pal_.border_strong : pal_.border));
-    dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(portal_btn.x + 0.5f, portal_btn.y + 0.5f, portal_btn.x + portal_btn.w - 0.5f, portal_btn.y + portal_btn.h - 0.5f), 8, 8), brush_.Get(), 1.0f);
-    draw_text(dc, "Developer Portal ↗", D2D1::RectF(portal_btn.x, portal_btn.y, portal_btn.x + portal_btn.w, portal_btn.y + portal_btn.h),
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(portal_btn.x + 0.5f, portal_btn.y + 0.5f, portal_btn.x + portal_btn.w - 0.5f, portal_btn.y + portal_btn.h - 0.5f),
+        8.0f, 8.0f), brush_.Get(), 1.0f);
+    draw_text(dc, "Dev Portal ↗", D2D1::RectF(portal_btn.x, portal_btn.y, portal_btn.x + portal_btn.w, portal_btn.y + portal_btn.h),
               11.0f, false, false, pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
     actions_.push_back({ portal_btn, [] {
         ShellExecuteW(nullptr, L"open", L"https://discord.com/developers/applications", nullptr, nullptr, SW_SHOWNORMAL);
@@ -2306,9 +3743,10 @@ void BubbleWindow::render_auth(ID2D1DeviceContext* dc, const DiscordSnapshot& sn
 
     HitRect login_btn{ portal_btn.x + portal_btn.w + 8.0f, by, w - 14.0f - (portal_btn.x + portal_btn.w + 8.0f), 32.0f };
     bool bh2 = login_btn.contains(hover_x_, hover_y_);
-    brush_->SetColor(argb_to_d2d(bh2 ? pal_.accent : with_alpha(pal_.accent, 0xDD)));
-    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(login_btn.x, login_btn.y, login_btn.x + login_btn.w, login_btn.y + login_btn.h), 8, 8), brush_.Get());
-    draw_text(dc, "Войти через Discord", D2D1::RectF(login_btn.x, login_btn.y, login_btn.x + login_btn.w, login_btn.y + login_btn.h),
+    brush_->SetColor(argb_to_d2d(bh2 ? pal_.accent_hover : pal_.accent));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(login_btn.x, login_btn.y, login_btn.x + login_btn.w, login_btn.y + login_btn.h), 8.0f, 8.0f), brush_.Get());
+    draw_text(dc, "Сохранить и войти", D2D1::RectF(login_btn.x, login_btn.y, login_btn.x + login_btn.w, login_btn.y + login_btn.h),
               11.5f, true, false, 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
     actions_.push_back({ login_btn, [this] {
         submit_auth_login();
@@ -2327,6 +3765,9 @@ void BubbleWindow::apply_drag_at(float dip_x, bool force_send) {
         last_drag_send_sec_ = now;
         switch (drag_kind_) {
             case DragKind::WasapiVol:
+                if (hub_.wasapi().state().muted && val > 0.01f) {
+                    hub_.toggle_wasapi_mute();
+                }
                 hub_.set_wasapi_volume(val);
                 break;
             case DragKind::OutputVol:
@@ -2530,7 +3971,7 @@ LRESULT BubbleWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
             if (kind_ == BubbleKind::Volume) {
                 hub_.adjust_master_volume(delta > 0 ? 0.05f : -0.05f);
-            } else if (kind_ == BubbleKind::Channels && hover_x_ < 176.0f && max_guild_scroll_y_ > 0.0f) {
+            } else if (kind_ == BubbleKind::Channels && hover_x_ < 60.0f && max_guild_scroll_y_ > 0.0f) {
                 guild_scroll_y_ = std::clamp(guild_scroll_y_ - (delta / 120.0f) * 34.0f, 0.0f, max_guild_scroll_y_);
                 render();
             } else if (max_scroll_y_ > 0.0f) {

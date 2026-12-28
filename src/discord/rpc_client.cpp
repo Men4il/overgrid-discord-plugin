@@ -637,6 +637,17 @@ void RpcClient::handle_response(HANDLE pipe, const std::string& cmd, const std::
             gi.id = g.get("id").as_string();
             gi.name = g.get("name").as_string();
             gi.icon_url = g.get("icon_url").as_string();
+            if (gi.icon_url.empty()) {
+                std::string icon = g.get("icon").as_string();
+                if (!gi.id.empty() && !icon.empty()) {
+                    gi.icon_url = "https://cdn.discordapp.com/icons/" + gi.id + "/" + icon + ".png?size=64";
+                }
+            } else {
+                size_t wp = gi.icon_url.find(".webp");
+                if (wp != std::string::npos) {
+                    gi.icon_url.replace(wp, 5, ".png");
+                }
+            }
             // Preserve previously fetched voice channels
             for (const auto& old : state_.guilds) {
                 if (old.id == gi.id) {

@@ -71,6 +71,7 @@ public:
     void start_discord_login(const std::string& client_id, bool request_rpc_scopes);
     void logout_discord();
     void trigger_rpc_authorize();
+    void set_user_status(const std::string& status); // "online", "idle", "dnd", "invisible"
 
 private:
     void rebuild_snapshot();
@@ -96,7 +97,9 @@ private:
     std::string oauth_user_id_;
     std::string oauth_username_;
     std::string oauth_avatar_url_;
+    std::string self_status_ = "online";
     std::vector<GuildInfo> oauth_guilds_;
+    std::thread startup_profile_worker_;
     std::string selected_guild_id_;
     bool uia_streaming_hint_ = false;
     std::string uia_streaming_target_;

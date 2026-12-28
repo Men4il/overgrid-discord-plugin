@@ -176,13 +176,13 @@ __declspec(dllexport) int overgrid_plugin_init(const OvergridHostApi* api) {
             }
         });
 
-    // 1. Register compact 2-row Discord widget (v4 with v3 fallback)
+    // 1. Register Pro Bento Discord widget (v4 with v3 fallback)
     OvergridWidgetDesc base_w{};
     base_w.type_id = "discord_voice_card";
     base_w.display_name = "Discord Голос";
-    base_w.icon_utf8 = "🎙";
-    base_w.default_width = 268.0;
-    base_w.default_height = 86.0;
+    base_w.icon_utf8 = "discord";
+    base_w.default_width = 292.0;
+    base_w.default_height = 96.0;
     base_w.refresh_interval_ms = 0; // Pure event-driven -> 0.0% idle CPU!
     base_w.on_render = cb_widget_render;
     base_w.on_click = cb_widget_click;
@@ -207,8 +207,8 @@ __declspec(dllexport) int overgrid_plugin_init(const OvergridHostApi* api) {
     OvergridDockTabDesc base_tab{};
     base_tab.id = "discord_quick";
     base_tab.tooltip_utf8 = "Discord — Голос и стрим";
-    base_tab.drawer_width = 274.0f;
-    base_tab.drawer_height = 196.0f;
+    base_tab.drawer_width = 296.0f;
+    base_tab.drawer_height = 228.0f;
     base_tab.on_render_icon = cb_dock_icon;
     base_tab.on_render_drawer = cb_dock_drawer;
     base_tab.on_click_drawer = cb_dock_click;
@@ -264,7 +264,7 @@ __declspec(dllexport) int overgrid_plugin_init(const OvergridHostApi* api) {
     }
 
     if (api->log_info) {
-        api->log_info(api->host_handle, api->plugin_id, "Overgrid Discord plugin v1.1.0 initialized (C++23/DirectComposition).");
+        api->log_info(api->host_handle, api->plugin_id, "Overgrid Discord plugin v1.2.0 initialized (C++23/DirectComposition).");
     }
 
     g_ctx = std::move(ctx);

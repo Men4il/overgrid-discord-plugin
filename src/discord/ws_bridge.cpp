@@ -211,6 +211,8 @@ void WsBridgeServer::handle_text_message(const std::string& text) {
     state_.connected = true;
     state_.self_user_id = root.get("self_user_id").as_string(state_.self_user_id);
     state_.self_username = root.get("self_username").as_string(state_.self_username);
+    state_.self_avatar_url = root.get("self_avatar_url").as_string(state_.self_avatar_url);
+    state_.self_status = root.get("self_status").as_string(state_.self_status);
 
     state_.in_voice = root.get("in_voice").as_bool(false);
     state_.guild_id = root.get("guild_id").as_string();
@@ -269,6 +271,12 @@ void WsBridgeServer::handle_text_message(const std::string& text) {
             g.id = jg.get("id").as_string();
             g.name = jg.get("name").as_string();
             g.icon_url = jg.get("icon_url").as_string();
+            if (g.icon_url.empty()) {
+                std::string icon = jg.get("icon").as_string();
+                if (!g.id.empty() && !icon.empty()) {
+                    g.icon_url = "https://cdn.discordapp.com/icons/" + g.id + "/" + icon + ".png?size=64";
+                }
+            }
             for (const auto& jc : jg.get("channels").as_array()) {
                 ChannelInfo c;
                 c.id = jc.get("id").as_string();

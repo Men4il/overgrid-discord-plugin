@@ -10,7 +10,19 @@ using Microsoft::WRL::ComPtr;
 
 namespace ogd {
 
-static constexpr size_t kMaxAvatars = 64;
+static constexpr size_t kMaxAvatars = 160;
+
+// Windows WIC natively decodes PNG/JPEG/GIF, while WebP fails unless an optional MS Store codec is installed.
+// Convert Discord CDN .webp URLs to .png so server icons & avatars decode reliably on every Windows machine.
+static std::string normalize_discord_cdn_url(std::string url) {
+    if (url.find("cdn.discordapp.com/") != std::string::npos) {
+        size_t pos = url.find(".webp");
+        if (pos != std::string::npos) {
+            url.replace(pos, 5, ".png");
+        }
+    }
+    return url;
+}
 
 uint64_t AvatarCache::hash_key(const std::string& url) {
     uint64_t h = 14695981039346656037ULL;
@@ -62,7 +74,8 @@ bool AvatarCache::download_url(void* winhttp_session, const std::string& url, st
     HINTERNET sess = static_cast<HINTERNET>(winhttp_session);
     if (!sess) return false;
 
-    std::wstring wurl = utf8_to_wide(url);
+    std::string fetch_url = normalize_discord_cdn_url(url);
+    std::wstring wurl = utf8_to_wide(fetch_url);
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
     wchar_t host[256]{};

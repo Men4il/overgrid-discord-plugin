@@ -151,9 +151,11 @@ private:
                    float size, bool bold, bool mono, uint32_t argb,
                    DWRITE_TEXT_ALIGNMENT align_h = DWRITE_TEXT_ALIGNMENT_LEADING,
                    DWRITE_PARAGRAPH_ALIGNMENT align_v = DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    float measure_text_width(const std::string& utf8, float size, bool bold, bool mono) const;
 
     void draw_slider(ID2D1DeviceContext* dc, float x, float y, float w, float h,
-                     float norm_0_1, uint32_t fill_col, float peak_0_1 = 0.0f);
+                     float norm_0_1, uint32_t fill_col, float peak_0_1 = 0.0f,
+                     bool show_center_detent = false);
 
     CachedD2DBitmap* get_or_upload_bitmap(ID2D1DeviceContext* dc, uint64_t key, const uint8_t* bgra, int bw, int bh);
 
@@ -207,6 +209,8 @@ private:
     bool merged_for_apps_ = false;
 
     // In-overlay Auth (OAuth2 PKCE) form state
+    bool auth_tab_api_ = false;
+    bool auth_status_menu_open_ = false;
     std::string auth_client_id_;
     size_t auth_caret_ = 0;
     bool auth_input_focused_ = false;
@@ -219,6 +223,9 @@ private:
     float auth_text_origin_x_ = 0.0f;
     float auth_text_scroll_x_ = 0.0f;
     bool has_palette_ = false;
+
+    // Members bubble accordion state
+    std::string expanded_member_id_;
 
     // Interactive hitboxes rebuilt each render
     std::vector<ActionHit> actions_;

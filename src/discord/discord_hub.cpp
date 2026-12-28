@@ -81,10 +81,32 @@ void DiscordHub::start(const std::string& data_dir,
 
     UiaScreenShare::prewarm_accessibility_async();
     rebuild_snapshot();
+
+    // Hydrate OAuth guild icons & profile avatar on startup if a token is already stored
+    if (!cfg.rpc_access_token.empty()) {
+        std::string token = cfg.rpc_access_token;
+        auto alive = alive_;
+        startup_profile_worker_ = std::thread([this, alive, token] {
+            OAuthSessionResult res{};
+            if (OAuthPkceClient::fetch_user_profile_and_guilds(token, res) &&
+                alive && alive->load(std::memory_order_relaxed)) {
+                {
+                    std::lock_guard lk(merge_mu_);
+                    if (!res.user_id.empty()) oauth_user_id_ = res.user_id;
+                    if (!res.display_name.empty()) oauth_username_ = res.display_name;
+                    else if (!res.username.empty()) oauth_username_ = res.username;
+                    if (!res.avatar_url.empty()) oauth_avatar_url_ = res.avatar_url;
+                    if (!res.guilds.empty()) oauth_guilds_ = std::move(res.guilds);
+                }
+                rebuild_snapshot();
+            }
+        });
+    }
 }
 
 void DiscordHub::stop() {
     if (alive_) alive_->store(false, std::memory_order_relaxed);
+    if (startup_profile_worker_.joinable()) startup_profile_worker_.join();
     oauth_.cancel();
     rpc_.stop();
     bridge_.stop();
@@ -118,6 +140,7 @@ void DiscordHub::rebuild_snapshot() {
         next->self_user_id = oauth_user_id_;
         next->self_username = oauth_username_;
         next->self_avatar_url = oauth_avatar_url_;
+        next->self_status = self_status_.empty() ? "online" : self_status_;
 
         if (last_bridge_.connected || last_rpc_.pipe_found || last_wasapi_.available) {
             next->discord_running = true;
@@ -137,6 +160,11 @@ void DiscordHub::rebuild_snapshot() {
             next->status_text = "Bridge активен";
             if (!last_bridge_.self_user_id.empty()) next->self_user_id = last_bridge_.self_user_id;
             if (!last_bridge_.self_username.empty()) next->self_username = last_bridge_.self_username;
+            if (!last_bridge_.self_avatar_url.empty()) next->self_avatar_url = last_bridge_.self_avatar_url;
+            if (!last_bridge_.self_status.empty()) {
+                next->self_status = last_bridge_.self_status;
+                self_status_ = last_bridge_.self_status;
+            }
             next->in_voice = last_bridge_.in_voice;
             next->guild_id = last_bridge_.guild_id;
             next->guild_name = last_bridge_.guild_name;
@@ -208,6 +236,20 @@ void DiscordHub::rebuild_snapshot() {
             ? ScreenShareMode::Bridge
             : (cfg.stream_keybind_enabled ? ScreenShareMode::Keybind : ScreenShareMode::SmartUia);
 
+        // Backfill missing guild icon_urls from OAuth guilds list when RPC/Bridge omits them
+        if (!oauth_guilds_.empty()) {
+            for (auto& g : next->guilds) {
+                if (g.icon_url.empty()) {
+                    for (const auto& og : oauth_guilds_) {
+                        if (og.id == g.id && !og.icon_url.empty()) {
+                            g.icon_url = og.icon_url;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         auto& favs = cfg.favorite_guild_ids;
         for (auto& g : next->guilds) {
             g.is_favorite = (std::find(favs.begin(), favs.end(), g.id) != favs.end());
@@ -239,11 +281,19 @@ void DiscordHub::rebuild_snapshot() {
         }
     }
 
-    // Pre-warm avatars outside merge_mu_ to avoid nested lock contention
+    // Pre-warm avatars & guild icons outside merge_mu_ to avoid nested lock contention
+    if (!next->self_avatar_url.empty()) {
+        avatars_.get_or_fetch(next->self_avatar_url);
+    }
     for (auto& m : next->members) {
         if (!m.avatar_url.empty()) {
             m.avatar_cache_key = AvatarCache::hash_key(m.avatar_url);
             avatars_.get_or_fetch(m.avatar_url);
+        }
+    }
+    for (const auto& g : next->guilds) {
+        if (!g.icon_url.empty()) {
+            avatars_.get_or_fetch(g.icon_url);
         }
     }
 
@@ -694,6 +744,31 @@ void DiscordHub::trigger_rpc_authorize() {
         } else {
             start_discord_login(cfg.rpc_client_id, cfg.request_rpc_scopes);
         }
+    }
+}
+
+void DiscordHub::set_user_status(const std::string& status) {
+    if (status != "online" && status != "idle" && status != "dnd" && status != "invisible") {
+        return;
+    }
+    bool bridge_ok = false;
+    {
+        std::lock_guard lk(merge_mu_);
+        self_status_ = status;
+        bridge_ok = last_bridge_.connected;
+        if (bridge_ok) {
+            last_bridge_.self_status = status;
+        }
+    }
+    rebuild_snapshot();
+
+    if (bridge_ok) {
+        Json c = Json::object();
+        c["cmd"] = "set_status";
+        c["status"] = status;
+        bridge_.send_command(c);
+    } else if (on_notify_) {
+        on_notify_("Статус Discord", "Для синхронизации статуса с Discord подключите Bridge-плагин.", "●");
     }
 }
 

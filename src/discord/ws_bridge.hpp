@@ -18,6 +18,8 @@ struct BridgeStateData {
 
     std::string self_user_id;
     std::string self_username;
+    std::string self_avatar_url;
+    std::string self_status;
 
     bool in_voice = false;
     std::string guild_id;
