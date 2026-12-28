@@ -1,0 +1,18 @@
+{
+  "id": "overgrid.discord",
+  "name": "Discord Voice & Stream",
+  "version": "1.0.0",
+  "apiVersion": "4.0",
+  "kind": "logic",
+  "author": "DiscordOverlay",
+  "description": "Сверхлёгкий нативный C++23/DirectComposition виджет Discord для Overgrid: микрофон, звук, стрим экрана/приложений, громкость WASAPI и каждого участника, пинг, каналы и GPU бабл-окна.",
+  "nativeDll": "discord_plugin.dll",
+  "capabilities": [
+    "widgets",
+    "dock_tab",
+    "tile_actions",
+    "tray",
+    "hooks",
+    "hotkeys"
+  ]
+}

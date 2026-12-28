@@ -1,0 +1,26 @@
+# Build & package outputs
+build/
+build-*/
+dist/
+out/
+.vs/
+
+# Compiled binaries & intermediate artifacts
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.goplugin
+
+# Companion build sandbox
+vencord-build/
+node_modules/
+
+# Local config & user secrets
+discord_config.json
+*.local.json
+.env
