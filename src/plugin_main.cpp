@@ -4,7 +4,6 @@
 #include "discord/discord_hub.hpp"
 #include "ui/bubble_window.hpp"
 #include "ui/dock_tab.hpp"
-#include "ui/rpc_setup_dialog.hpp"
 #include "ui/widget_view.hpp"
 
 #include <atomic>
@@ -125,7 +124,7 @@ void cb_hk_stream(void* ud) {
 }
 void cb_tray_setup(void* ud) {
     auto* c = static_cast<PluginContext*>(ud);
-    if (c && c->hub) ogd::RpcSetupDialog::show(*c->hub);
+    if (c && c->bubble) c->bubble->open_auth_centered();
 }
 void cb_tray_open_discord(void*) {
     ogd::UiaScreenShare::focus_discord_window();
@@ -265,7 +264,7 @@ __declspec(dllexport) int overgrid_plugin_init(const OvergridHostApi* api) {
     }
 
     if (api->log_info) {
-        api->log_info(api->host_handle, api->plugin_id, "Overgrid Discord plugin v1.0.0 initialized (C++23/DirectComposition).");
+        api->log_info(api->host_handle, api->plugin_id, "Overgrid Discord plugin v1.1.0 initialized (C++23/DirectComposition).");
     }
 
     g_ctx = std::move(ctx);
@@ -277,7 +276,6 @@ __declspec(dllexport) void overgrid_plugin_shutdown(void) {
         g_ctx->shutting_down.store(true, std::memory_order_release);
     }
     ogd::UiaScreenShare::shutdown();
-    ogd::RpcSetupDialog::close_if_open();
     if (g_ctx) {
         if (g_ctx->hub) g_ctx->hub->stop();
         if (g_ctx->bubble) g_ctx->bubble->shutdown();

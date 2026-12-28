@@ -1,6 +1,5 @@
 #include "ui/dock_tab.hpp"
 #include "ui/icons.hpp"
-#include "ui/rpc_setup_dialog.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -164,17 +163,7 @@ void DockTabView::render_drawer(float w, float h, const OvergridDrawApi* d) {
 }
 
 void DockTabView::handle_click(float x, float y, float w, float h) {
-    if (btn_mic_.contains(x, y)) {
-        hub_.toggle_mute();
-        if (bubble_.is_open()) bubble_.bring_to_front(true);
-        return;
-    }
-    if (btn_deaf_.contains(x, y)) {
-        hub_.toggle_deaf();
-        if (bubble_.is_open()) bubble_.bring_to_front(true);
-        return;
-    }
-    if (btn_stream_.contains(x, y)) {
+    auto make_dock_anchor = [&]() -> BubbleAnchor {
         POINT cur{};
         GetCursorPos(&cur);
         BubbleAnchor a{};
@@ -190,7 +179,21 @@ void DockTabView::handle_click(float x, float y, float w, float h) {
             cur.x + static_cast<int>(std::round((w - x) * a.dpi_scale)),
             cur.y + static_cast<int>(std::round((h - y) * a.dpi_scale))
         };
-        bubble_.toggle(BubbleKind::ScreenShare, a, last_pal_);
+        return a;
+    };
+
+    if (btn_mic_.contains(x, y)) {
+        hub_.toggle_mute();
+        if (bubble_.is_open()) bubble_.bring_to_front(true);
+        return;
+    }
+    if (btn_deaf_.contains(x, y)) {
+        hub_.toggle_deaf();
+        if (bubble_.is_open()) bubble_.bring_to_front(true);
+        return;
+    }
+    if (btn_stream_.contains(x, y)) {
+        bubble_.toggle(BubbleKind::ScreenShare, make_dock_anchor(), last_pal_);
         return;
     }
     if (btn_leave_.contains(x, y)) {
@@ -204,7 +207,7 @@ void DockTabView::handle_click(float x, float y, float w, float h) {
         return;
     }
     if (btn_setup_.contains(x, y)) {
-        RpcSetupDialog::show(hub_);
+        bubble_.toggle(BubbleKind::Auth, make_dock_anchor(), last_pal_);
         return;
     }
 }

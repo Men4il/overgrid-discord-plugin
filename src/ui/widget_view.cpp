@@ -2,7 +2,6 @@
 #include "capture/uia_screenshare.hpp"
 #include "core/utf8.hpp"
 #include "ui/icons.hpp"
-#include "ui/rpc_setup_dialog.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -432,12 +431,12 @@ void WidgetView::handle_left_click(const char* tile_id, float x, float y, float 
             break;
         case HitZone::ChannelHeader:
             if (!snap->oauth_logged_in && !snap->bridge_connected) {
-                bubble_.hide(true);
                 auto cfg = hub_.config().get();
                 if (!cfg.rpc_client_id.empty()) {
+                    bubble_.hide(true);
                     hub_.start_discord_login(cfg.rpc_client_id, cfg.request_rpc_scopes);
                 } else {
-                    RpcSetupDialog::show(hub_);
+                    bubble_.toggle(BubbleKind::Auth, anchor, last_palette_);
                 }
             } else {
                 bubble_.toggle(BubbleKind::Channels, anchor, last_palette_);
@@ -461,8 +460,7 @@ void WidgetView::on_context_menu_select(int item_id, void* user_data) {
     if (!self) return;
     switch (item_id) {
         case 1:
-            self->bubble_.hide(true);
-            RpcSetupDialog::show(self->hub_);
+            self->bubble_.open_auth(self->last_ctx_anchor_, self->last_palette_);
             break;
         case 2:
             self->hub_.logout_discord();
@@ -478,8 +476,9 @@ void WidgetView::on_context_menu_select(int item_id, void* user_data) {
     }
 }
 
-void WidgetView::show_tile_context_menu(const char* tile_id, float x, float y) {
+void WidgetView::show_tile_context_menu(const char* tile_id, float x, float y, float w, float h) {
     if (!api_ || api_->abi_version < OVERGRID_PLUGIN_ABI_VERSION_V4 || !api_->show_context_menu) return;
+    last_ctx_anchor_ = make_anchor(tile_id, x, y, w, h);
     bubble_.hide(true);
     auto snap = hub_.snapshot();
     OvergridMenuItemV4 items[5]{};
@@ -607,7 +606,7 @@ int WidgetView::on_pointer(const char* tile_id, const OvergridPointerEvent* ev) 
             return 1;
         }
         if (ev->button == OVERGRID_BTN_RIGHT) {
-            show_tile_context_menu(tile_id, ev->local_x, ev->local_y);
+            show_tile_context_menu(tile_id, ev->local_x, ev->local_y, ev->width, ev->height);
             return 1;
         }
         if (ev->button == OVERGRID_BTN_MIDDLE) {

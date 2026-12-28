@@ -2,8 +2,9 @@
 #include "capture/source_enum.hpp"
 #include "capture/uia_screenshare.hpp"
 #include "core/utf8.hpp"
-#include "ui/rpc_setup_dialog.hpp"
+#include "discord/oauth_pkce.hpp"
 
+#include <shellapi.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -61,12 +62,14 @@ void BubbleWindow::init() {
     hwnd_ = nullptr;
     if (!cursor_arrow_) cursor_arrow_ = LoadCursorW(nullptr, IDC_ARROW);
     if (!cursor_hand_)  cursor_hand_  = LoadCursorW(nullptr, IDC_HAND);
+    if (!cursor_ibeam_) cursor_ibeam_ = LoadCursorW(nullptr, IDC_IBEAM);
     HINSTANCE hinst = self_dll_module();
     UnregisterClassW(kBubbleWndClass, hinst);
     UnregisterClassW(kBubbleWndClass, GetModuleHandleW(nullptr));
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = wnd_proc_static;
     wc.hInstance = hinst;
     wc.hCursor = cursor_arrow_;
@@ -450,6 +453,14 @@ void BubbleWindow::compute_bubble_size(float& out_w_dip, float& out_h_dip) const
             out_h_dip = 218.0f;
             break;
         }
+        case BubbleKind::Auth: {
+            out_w_dip = 376.0f;
+            float base_h = 288.0f;
+            if (snap->oauth_logged_in || snap->bridge_connected) base_h += 42.0f;
+            if (!auth_validation_err_.empty()) base_h += 20.0f;
+            out_h_dip = base_h;
+            break;
+        }
         default:
             out_w_dip = 260.0f;
             out_h_dip = 160.0f;
@@ -475,22 +486,31 @@ void BubbleWindow::position_window(float w_dip, float h_dip) {
     RECT work{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
     if (GetMonitorInfoW(hmon, &mi)) work = mi.rcWork;
 
-    int x = center.x - w_px / 2;
-    int y_below = anchor_.tile_screen_px.bottom + gap_px;
-    int y_above = anchor_.tile_screen_px.top - gap_px - h_px;
+    int x = 0;
+    int y = 0;
+    if (anchor_.center_on_screen) {
+        open_above_ = false;
+        x = work.left + (work.right - work.left - w_px) / 2;
+        y = work.top + (work.bottom - work.top - h_px) / 2;
+    } else {
+        x = center.x - w_px / 2;
+        int y_below = anchor_.tile_screen_px.bottom + gap_px;
+        int y_above = anchor_.tile_screen_px.top - gap_px - h_px;
 
-    int y = y_below;
-    open_above_ = false;
-    if (y_below + h_px > work.bottom - gap_px && y_above >= work.top + gap_px) {
-        y = y_above;
-        open_above_ = true;
+        y = y_below;
+        open_above_ = false;
+        if (y_below + h_px > work.bottom - gap_px && y_above >= work.top + gap_px) {
+            y = y_above;
+            open_above_ = true;
+        }
     }
 
     x = std::clamp(x, static_cast<int>(work.left) + gap_px, static_cast<int>(work.right) - w_px - gap_px);
     y = std::clamp(y, static_cast<int>(work.top) + gap_px, static_cast<int>(work.bottom) - h_px - gap_px);
 
     window_rect_px_ = { x, y, x + w_px, y + h_px };
-    SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w_px, h_px, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    UINT swp_flags = SWP_SHOWWINDOW | (kind_ == BubbleKind::Auth ? 0u : SWP_NOACTIVATE);
+    SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w_px, h_px, swp_flags);
     resize_swapchain(w_px, h_px);
 }
 
@@ -560,6 +580,87 @@ void BubbleWindow::rebuild_merged_sources(const DiscordSnapshot& snap) {
     }
 }
 
+void BubbleWindow::set_activatable(bool activatable) {
+    if (!hwnd_) return;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    LONG_PTR next = activatable ? (ex & ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE))
+                                : (ex | static_cast<LONG_PTR>(WS_EX_NOACTIVATE));
+    if (next != ex) {
+        SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, next);
+    }
+}
+
+void BubbleWindow::init_auth_form() {
+    auto cfg = hub_.config().get();
+    auth_client_id_ = cfg.rpc_client_id;
+    auth_caret_ = auth_client_id_.size();
+    auth_input_focused_ = true;
+    auth_select_all_ = false;
+    auth_rpc_scopes_ = cfg.request_rpc_scopes;
+    auth_copied_until_sec_ = 0.0;
+    auth_caret_blink_t0_ = monotonic_sec();
+    auth_validation_err_.clear();
+    auth_text_scroll_x_ = 0.0f;
+}
+
+void BubbleWindow::open_auth(const BubbleAnchor& anchor, const UiPalette& palette) {
+    init();
+    if (!hwnd_) return;
+
+    kind_ = BubbleKind::Auth;
+    anchor_ = anchor;
+    pal_ = palette;
+    has_palette_ = true;
+    scroll_y_ = 0.0f;
+    guild_scroll_y_ = 0.0f;
+    drag_kind_ = DragKind::None;
+    mouse_tracked_.store(false, std::memory_order_relaxed);
+    last_hover_ = {};
+    last_rendered_peak_ = -1.0f;
+    closing_ = false;
+    init_auth_form();
+    set_activatable(true);
+
+    float w_dip = 376.0f, h_dip = 290.0f;
+    compute_bubble_size(w_dip, h_dip);
+    position_window(w_dip, h_dip);
+
+    if (!visible_) {
+        anim_t_ = 0.0f;
+    }
+    visible_ = true;
+    last_tick_sec_ = monotonic_sec();
+    install_outside_hook();
+    SetForegroundWindow(hwnd_);
+    SetFocus(hwnd_);
+    render();
+    start_anim_timer();
+}
+
+void BubbleWindow::open_auth_centered() {
+    BubbleAnchor a{};
+    a.center_on_screen = true;
+    a.dpi_scale = 1.0f;
+    if (api_ && api_->abi_version >= OVERGRID_PLUGIN_ABI_VERSION_V4 && api_->get_host_env) {
+        OvergridHostEnvV4 env{};
+        env.struct_size = sizeof(env);
+        if (api_->get_host_env(api_->host_handle, &env)) {
+            if (env.dpi_scale > 0.2f) a.dpi_scale = env.dpi_scale;
+            if (env.monitor_width > 0 && env.monitor_height > 0) {
+                int cx = env.monitor_left + env.monitor_width / 2;
+                int cy = env.monitor_top + env.monitor_height / 2;
+                a.tile_screen_px = { cx, cy, cx, cy };
+            }
+        }
+    }
+    if (a.tile_screen_px.left == 0 && a.tile_screen_px.right == 0) {
+        POINT cur{};
+        GetCursorPos(&cur);
+        a.tile_screen_px = { cur.x, cur.y, cur.x, cur.y };
+    }
+    open_auth(a, has_palette_ ? pal_ : UiPalette{});
+}
+
 void BubbleWindow::toggle(BubbleKind kind, const BubbleAnchor& anchor, const UiPalette& palette) {
     init();
     if (!hwnd_) return;
@@ -569,9 +670,15 @@ void BubbleWindow::toggle(BubbleKind kind, const BubbleAnchor& anchor, const UiP
         return;
     }
 
+    if (kind == BubbleKind::Auth) {
+        open_auth(anchor, palette);
+        return;
+    }
+
     kind_ = kind;
     anchor_ = anchor;
     pal_ = palette;
+    has_palette_ = true;
     scroll_y_ = 0.0f;
     guild_scroll_y_ = 0.0f;
     drag_kind_ = DragKind::None;
@@ -579,6 +686,9 @@ void BubbleWindow::toggle(BubbleKind kind, const BubbleAnchor& anchor, const UiP
     last_hover_ = {};
     last_rendered_peak_ = -1.0f;
     closing_ = false;
+    auth_input_focused_ = false;
+    auth_select_all_ = false;
+    set_activatable(false);
 
     if (kind == BubbleKind::ScreenShare) {
         refresh_capture_sources();
@@ -606,6 +716,9 @@ void BubbleWindow::toggle(BubbleKind kind, const BubbleAnchor& anchor, const UiP
 void BubbleWindow::hide(bool immediate) {
     if (!visible_ || !hwnd_) return;
     drag_kind_ = DragKind::None;
+    auth_input_focused_ = false;
+    auth_select_all_ = false;
+    set_activatable(false);
     mouse_tracked_.store(false, std::memory_order_relaxed);
     hover_x_ = -10000.0f;
     hover_y_ = -10000.0f;
@@ -701,6 +814,28 @@ void BubbleWindow::on_timer() {
             render();
         }
         return;
+    }
+
+    // Light 2Hz caret blink / copy-confirmation timeout when Auth card is open
+    if (visible_ && !closing_ && kind_ == BubbleKind::Auth) {
+        bool need_timer = false;
+        if (auth_copied_until_sec_ > 0.0) {
+            if (now >= auth_copied_until_sec_) {
+                auth_copied_until_sec_ = 0.0;
+                render();
+            } else {
+                need_timer = true;
+            }
+        }
+        if (auth_input_focused_) {
+            set_timer_interval(500);
+            render();
+            return;
+        }
+        if (need_timer) {
+            set_timer_interval(250);
+            return;
+        }
     }
 
     // Final frame at anim_t_ == 1.0f, then stop timer -> 0.0% CPU at idle!
@@ -827,6 +962,7 @@ void BubbleWindow::render() {
     actions_.clear();
     sliders_.clear();
     hover_rects_.clear();
+    auth_input_rect_ = {};
 
     auto snap = hub_.snapshot();
     ID2D1DeviceContext* dc = d2d_ctx_.Get();
@@ -863,6 +999,7 @@ void BubbleWindow::render() {
             case BubbleKind::ScreenShare: render_screenshare(dc, *snap, width_dip_, height_dip_); break;
             case BubbleKind::Volume:      render_volume(dc, *snap, width_dip_, height_dip_); break;
             case BubbleKind::Ping:        render_ping(dc, *snap, width_dip_, height_dip_); break;
+            case BubbleKind::Auth:        render_auth(dc, *snap, width_dip_, height_dip_); break;
             default: break;
         }
     }
@@ -1034,8 +1171,7 @@ void BubbleWindow::render_channels(ID2D1DeviceContext* dc, const DiscordSnapshot
                   D2D1::RectF(setup_btn.x, setup_btn.y, setup_btn.x + setup_btn.w, setup_btn.y + setup_btn.h),
                   12.0f, true, false, 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
         actions_.push_back({ setup_btn, [this] {
-            hide(true);
-            RpcSetupDialog::show(hub_);
+            open_auth(anchor_, pal_);
         }});
         return;
     }
@@ -1645,8 +1781,7 @@ void BubbleWindow::render_ping(ID2D1DeviceContext* dc, const DiscordSnapshot& sn
               D2D1::RectF(btn_rpc.x, btn_rpc.y, btn_rpc.x + btn_rpc.w, btn_rpc.y + btn_rpc.h),
               11.5f, true, false, 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
     actions_.push_back({ btn_rpc, [this] {
-        hide(true);
-        RpcSetupDialog::show(hub_);
+        open_auth(anchor_, pal_);
     }});
 
     HitRect btn_reauth{ btn_rpc.x + btn_rpc.w + 8, by, w - 14 - (btn_rpc.x + btn_rpc.w + 8), 30 };
@@ -1657,6 +1792,526 @@ void BubbleWindow::render_ping(ID2D1DeviceContext* dc, const DiscordSnapshot& sn
               11.0f, false, false, pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
     actions_.push_back({ btn_reauth, [this] {
         hub_.trigger_rpc_authorize();
+    }});
+}
+
+void BubbleWindow::auth_copy_clipboard(const std::string& utf8) const {
+    if (utf8.empty()) return;
+    std::wstring ws = utf8_to_wide(utf8);
+    if (!OpenClipboard(hwnd_)) return;
+    EmptyClipboard();
+    size_t bytes = (ws.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (mem) {
+        void* dst = GlobalLock(mem);
+        if (dst) {
+            memcpy(dst, ws.c_str(), bytes);
+            GlobalUnlock(mem);
+            SetClipboardData(CF_UNICODETEXT, mem);
+        }
+    }
+    CloseClipboard();
+}
+
+void BubbleWindow::auth_paste_clipboard() {
+    if (!OpenClipboard(hwnd_)) return;
+    std::wstring pasted;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (h) {
+        const wchar_t* ptr = static_cast<const wchar_t*>(GlobalLock(h));
+        if (ptr) {
+            pasted = ptr;
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+
+    std::string clean;
+    clean.reserve(pasted.size());
+    for (wchar_t ch : pasted) {
+        if (ch >= 0x21 && ch <= 0x7E) {
+            clean.push_back(static_cast<char>(ch));
+        }
+    }
+    if (clean.empty()) return;
+
+    if (auth_select_all_) {
+        auth_client_id_.clear();
+        auth_caret_ = 0;
+        auth_select_all_ = false;
+    }
+    auth_caret_ = std::min(auth_caret_, auth_client_id_.size());
+    size_t room = (auth_client_id_.size() < 64) ? (64 - auth_client_id_.size()) : 0;
+    if (room > 0) {
+        if (clean.size() > room) clean.resize(room);
+        auth_client_id_.insert(auth_caret_, clean);
+        auth_caret_ += clean.size();
+    }
+    auth_input_focused_ = true;
+    auth_caret_blink_t0_ = monotonic_sec();
+    if (!auth_validation_err_.empty()) {
+        auth_validation_err_.clear();
+        float nw = width_dip_, nh = height_dip_;
+        compute_bubble_size(nw, nh);
+        position_window(nw, nh);
+    }
+    set_timer_interval(500);
+    render();
+}
+
+void BubbleWindow::submit_auth_login() {
+    std::string cid;
+    cid.reserve(auth_client_id_.size());
+    for (char c : auth_client_id_) {
+        if (static_cast<unsigned char>(c) >= 0x21 && static_cast<unsigned char>(c) <= 0x7E) {
+            cid.push_back(c);
+        }
+    }
+    if (cid.empty()) {
+        auth_validation_err_ = "Введите Client ID приложения Discord";
+        auth_input_focused_ = true;
+        auth_caret_blink_t0_ = monotonic_sec();
+        float nw = width_dip_, nh = height_dip_;
+        compute_bubble_size(nw, nh);
+        position_window(nw, nh);
+        set_timer_interval(500);
+        render();
+        return;
+    }
+    auth_validation_err_.clear();
+    hub_.start_discord_login(cid, auth_rpc_scopes_);
+    hide(false);
+}
+
+float BubbleWindow::measure_auth_text_x(size_t char_index) const {
+    if (!dwrite_ || auth_client_id_.empty() || char_index == 0) return 0.0f;
+    std::wstring ws = utf8_to_wide(auth_client_id_);
+    UINT32 pos = static_cast<UINT32>(std::min<size_t>(char_index, ws.size()));
+
+    ComPtr<IDWriteTextFormat> tf;
+    if (FAILED(dwrite_->CreateTextFormat(L"Cascadia Mono", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                         12.0f, L"", &tf)) || !tf) {
+        return static_cast<float>(pos) * 7.2f;
+    }
+    tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(dwrite_->CreateTextLayout(ws.c_str(), static_cast<UINT32>(ws.size()), tf.Get(),
+                                         4000.0f, 24.0f, &layout)) || !layout) {
+        return static_cast<float>(pos) * 7.2f;
+    }
+    FLOAT x = 0.0f, y = 0.0f;
+    DWRITE_HIT_TEST_METRICS hm{};
+    if (pos == ws.size()) {
+        if (SUCCEEDED(layout->HitTestTextPosition(pos - 1, TRUE, &x, &y, &hm))) return x;
+    } else {
+        if (SUCCEEDED(layout->HitTestTextPosition(pos, FALSE, &x, &y, &hm))) return x;
+    }
+    return static_cast<float>(pos) * 7.2f;
+}
+
+size_t BubbleWindow::hit_test_auth_caret(float rel_x) const {
+    if (!dwrite_ || auth_client_id_.empty() || rel_x <= 0.0f) return 0;
+    std::wstring ws = utf8_to_wide(auth_client_id_);
+    ComPtr<IDWriteTextFormat> tf;
+    if (FAILED(dwrite_->CreateTextFormat(L"Cascadia Mono", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                         12.0f, L"", &tf)) || !tf) {
+        return ws.size();
+    }
+    tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(dwrite_->CreateTextLayout(ws.c_str(), static_cast<UINT32>(ws.size()), tf.Get(),
+                                         4000.0f, 24.0f, &layout)) || !layout) {
+        return ws.size();
+    }
+    BOOL is_trailing = FALSE;
+    BOOL is_inside = FALSE;
+    DWRITE_HIT_TEST_METRICS hm{};
+    if (SUCCEEDED(layout->HitTestPoint(rel_x, 8.0f, &is_trailing, &is_inside, &hm))) {
+        size_t idx = static_cast<size_t>(hm.textPosition) + (is_trailing ? 1u : 0u);
+        return std::min(idx, auth_client_id_.size());
+    }
+    return auth_client_id_.size();
+}
+
+bool BubbleWindow::handle_auth_keydown(WPARAM vk) {
+    if (vk == VK_ESCAPE) {
+        hide(false);
+        return true;
+    }
+    if (vk == VK_RETURN) {
+        submit_auth_login();
+        return true;
+    }
+
+    bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+    if ((ctrl && vk == 'V') || (shift && vk == VK_INSERT)) {
+        auth_paste_clipboard();
+        return true;
+    }
+    if (!auth_input_focused_) return false;
+
+    if (ctrl && vk == 'A') {
+        auth_select_all_ = !auth_client_id_.empty();
+        auth_caret_ = auth_client_id_.size();
+        auth_caret_blink_t0_ = monotonic_sec();
+        render();
+        return true;
+    }
+    if (ctrl && vk == 'C') {
+        if (!auth_client_id_.empty()) auth_copy_clipboard(auth_client_id_);
+        return true;
+    }
+    if (ctrl && vk == 'X') {
+        if (!auth_client_id_.empty()) {
+            auth_copy_clipboard(auth_client_id_);
+            auth_client_id_.clear();
+            auth_caret_ = 0;
+            auth_select_all_ = false;
+            auth_caret_blink_t0_ = monotonic_sec();
+            render();
+        }
+        return true;
+    }
+    if (vk == VK_BACK) {
+        if (auth_select_all_) {
+            auth_client_id_.clear();
+            auth_caret_ = 0;
+            auth_select_all_ = false;
+        } else if (auth_caret_ > 0 && auth_caret_ <= auth_client_id_.size()) {
+            auth_client_id_.erase(auth_caret_ - 1, 1);
+            --auth_caret_;
+        }
+        auth_caret_blink_t0_ = monotonic_sec();
+        render();
+        return true;
+    }
+    if (vk == VK_DELETE) {
+        if (auth_select_all_) {
+            auth_client_id_.clear();
+            auth_caret_ = 0;
+            auth_select_all_ = false;
+        } else if (auth_caret_ < auth_client_id_.size()) {
+            auth_client_id_.erase(auth_caret_, 1);
+        }
+        auth_caret_blink_t0_ = monotonic_sec();
+        render();
+        return true;
+    }
+    if (vk == VK_LEFT) {
+        if (auth_select_all_) {
+            auth_caret_ = 0;
+            auth_select_all_ = false;
+        } else if (auth_caret_ > 0) {
+            --auth_caret_;
+        }
+        auth_caret_blink_t0_ = monotonic_sec();
+        render();
+        return true;
+    }
+    if (vk == VK_RIGHT) {
+        if (auth_select_all_) {
+            auth_caret_ = auth_client_id_.size();
+            auth_select_all_ = false;
+        } else if (auth_caret_ < auth_client_id_.size()) {
+            ++auth_caret_;
+        }
+        auth_caret_blink_t0_ = monotonic_sec();
+        render();
+        return true;
+    }
+    if (vk == VK_HOME) {
+        auth_caret_ = 0;
+        auth_select_all_ = false;
+        auth_caret_blink_t0_ = monotonic_sec();
+        render();
+        return true;
+    }
+    if (vk == VK_END) {
+        auth_caret_ = auth_client_id_.size();
+        auth_select_all_ = false;
+        auth_caret_blink_t0_ = monotonic_sec();
+        render();
+        return true;
+    }
+    return false;
+}
+
+bool BubbleWindow::handle_auth_char(wchar_t ch) {
+    if (!auth_input_focused_) return false;
+    if (ch < 0x20 || ch == 0x7F) return false;
+    if (ch < 0x21 || ch > 0x7E) return true; // Ignore spaces / non-ASCII for Client ID
+
+    if (auth_select_all_) {
+        auth_client_id_.clear();
+        auth_caret_ = 0;
+        auth_select_all_ = false;
+    }
+    auth_caret_ = std::min(auth_caret_, auth_client_id_.size());
+    if (auth_client_id_.size() < 64) {
+        auth_client_id_.insert(auth_caret_, 1, static_cast<char>(ch));
+        ++auth_caret_;
+    }
+    auth_caret_blink_t0_ = monotonic_sec();
+    if (!auth_validation_err_.empty()) {
+        auth_validation_err_.clear();
+        float nw = width_dip_, nh = height_dip_;
+        compute_bubble_size(nw, nh);
+        position_window(nw, nh);
+    }
+    set_timer_interval(500);
+    render();
+    return true;
+}
+
+void BubbleWindow::update_cursor_for_hover() {
+    if (kind_ == BubbleKind::Auth && auth_input_rect_.contains(hover_x_, hover_y_)) {
+        SetCursor(cursor_ibeam_ ? cursor_ibeam_ : cursor_arrow_);
+        return;
+    }
+    bool hand = (last_hover_.slider_idx >= 0) ||
+                (last_hover_.action_idx >= 0 &&
+                 last_hover_.action_idx < static_cast<int>(actions_.size()) &&
+                 actions_[static_cast<size_t>(last_hover_.action_idx)].hand_cursor);
+    SetCursor(hand ? cursor_hand_ : cursor_arrow_);
+}
+
+void BubbleWindow::render_auth(ID2D1DeviceContext* dc, const DiscordSnapshot& snap, float w, float h) {
+    // Header: Title + OAuth2 PKCE pill + Close button
+    draw_text(dc, "Авторизация Discord", D2D1::RectF(14, 10, w - 122, 32), 13.5f, true, false, pal_.text_primary);
+
+    brush_->SetColor(argb_to_d2d(pal_.accent_soft));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(w - 118, 12, w - 42, 30), 6, 6), brush_.Get());
+    draw_text(dc, "OAuth2 PKCE", D2D1::RectF(w - 118, 12, w - 42, 30), 9.5f, true, true, pal_.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    HitRect close_btn{ w - 34, 10, 22, 22 };
+    bool chov = close_btn.contains(hover_x_, hover_y_);
+    brush_->SetColor(argb_to_d2d(chov ? pal_.red_soft : pal_.bg_elevated));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(close_btn.x, close_btn.y, close_btn.x + close_btn.w, close_btn.y + close_btn.h), 6, 6), brush_.Get());
+    draw_text(dc, "✕", D2D1::RectF(close_btn.x, close_btn.y, close_btn.x + close_btn.w, close_btn.y + close_btn.h),
+              10.5f, true, false, chov ? pal_.red : pal_.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    actions_.push_back({ close_btn, [this] { hide(false); } });
+
+    float y = 40.0f;
+
+    // Optional logged-in / bridge active status card
+    if (snap.oauth_logged_in || snap.bridge_connected) {
+        D2D1_RECT_F card = D2D1::RectF(14, y, w - 14, y + 34.0f);
+        brush_->SetColor(argb_to_d2d(pal_.bg_elevated));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(card, 8, 8), brush_.Get());
+        brush_->SetColor(argb_to_d2d(with_alpha(pal_.green, 0x66)));
+        dc->DrawRoundedRectangle(D2D1::RoundedRect(card, 8, 8), brush_.Get(), 1.0f);
+
+        brush_->SetColor(argb_to_d2d(pal_.green));
+        dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(card.left + 12.0f, (card.top + card.bottom) * 0.5f), 4.0f, 4.0f), brush_.Get());
+
+        std::string who;
+        if (snap.bridge_connected) {
+            who = snap.self_username.empty() ? "Vencord Bridge активен" : ("@" + snap.self_username + " · Bridge");
+        } else {
+            who = snap.self_username.empty() ? "Вход выполнен" : ("Аккаунт: @" + snap.self_username);
+        }
+        float text_right = snap.oauth_logged_in ? (card.right - 76.0f) : (card.right - 10.0f);
+        draw_text(dc, who, D2D1::RectF(card.left + 22.0f, card.top, text_right, card.bottom),
+                  11.5f, true, false, pal_.text_primary);
+
+        if (snap.oauth_logged_in) {
+            HitRect out_btn{ card.right - 68.0f, card.top + 5.0f, 62.0f, 24.0f };
+            bool ohov = out_btn.contains(hover_x_, hover_y_);
+            brush_->SetColor(argb_to_d2d(ohov ? pal_.red : pal_.red_soft));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(out_btn.x, out_btn.y, out_btn.x + out_btn.w, out_btn.y + out_btn.h), 6, 6), brush_.Get());
+            draw_text(dc, "Выйти", D2D1::RectF(out_btn.x, out_btn.y, out_btn.x + out_btn.w, out_btn.y + out_btn.h),
+                      10.5f, true, false, ohov ? 0xFFFFFFFF : pal_.red, DWRITE_TEXT_ALIGNMENT_CENTER);
+            actions_.push_back({ out_btn, [this] {
+                hub_.logout_discord();
+                hide(false);
+            }});
+        }
+        y += 42.0f;
+    }
+
+    // Short 2-line instruction
+    draw_text(dc, "Укажите Client ID (OAuth2 → Public Client) без Client Secret.\nНажмите «Войти через Discord» — браузер выполнит вход в 1 клик.",
+              D2D1::RectF(14, y, w - 14, y + 32.0f), 10.5f, false, false, pal_.text_secondary,
+              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    y += 38.0f;
+
+    // Client ID label + input box + 1-click Paste button
+    draw_text(dc, "Client ID приложения Discord", D2D1::RectF(14, y, w - 14, y + 16.0f),
+              10.5f, true, false, pal_.text_secondary);
+    y += 19.0f;
+
+    const float paste_w = 78.0f;
+    const float field_h = 32.0f;
+    auth_input_rect_ = { 14.0f, y, w - 28.0f - paste_w - 6.0f, field_h };
+    hover_rects_.push_back(auth_input_rect_);
+
+    bool in_hov = auth_input_rect_.contains(hover_x_, hover_y_);
+    brush_->SetColor(argb_to_d2d(pal_.bg_elevated));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(auth_input_rect_.x, auth_input_rect_.y, auth_input_rect_.x + auth_input_rect_.w, auth_input_rect_.y + auth_input_rect_.h),
+        8, 8), brush_.Get());
+
+    uint32_t in_brd = !auth_validation_err_.empty() ? pal_.red
+                    : (auth_input_focused_ ? pal_.accent : (in_hov ? pal_.border_strong : pal_.border));
+    brush_->SetColor(argb_to_d2d(in_brd));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(
+        D2D1::RectF(auth_input_rect_.x + 0.5f, auth_input_rect_.y + 0.5f,
+                    auth_input_rect_.x + auth_input_rect_.w - 0.5f, auth_input_rect_.y + auth_input_rect_.h - 0.5f),
+        8, 8), brush_.Get(), auth_input_focused_ ? 1.5f : 1.0f);
+
+    // Text / placeholder / selection / caret inside Client ID input
+    const float pad_x = 9.0f;
+    auth_text_origin_x_ = auth_input_rect_.x + pad_x;
+    float visible_w = std::max(10.0f, auth_input_rect_.w - pad_x * 2.0f);
+    float caret_rel_x = measure_auth_text_x(auth_caret_);
+    if (caret_rel_x - auth_text_scroll_x_ > visible_w - 2.0f) {
+        auth_text_scroll_x_ = caret_rel_x - (visible_w - 2.0f);
+    } else if (caret_rel_x < auth_text_scroll_x_) {
+        auth_text_scroll_x_ = caret_rel_x;
+    }
+    if (auth_client_id_.empty()) auth_text_scroll_x_ = 0.0f;
+
+    dc->PushAxisAlignedClip(D2D1::RectF(auth_input_rect_.x + 4.0f, auth_input_rect_.y + 2.0f,
+                                        auth_input_rect_.x + auth_input_rect_.w - 4.0f, auth_input_rect_.y + auth_input_rect_.h - 2.0f),
+                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    if (auth_client_id_.empty()) {
+        draw_text(dc, "Например: 1234567890123456789",
+                  D2D1::RectF(auth_text_origin_x_, auth_input_rect_.y, auth_input_rect_.x + auth_input_rect_.w - pad_x, auth_input_rect_.y + field_h),
+                  11.0f, false, true, pal_.text_muted);
+    } else {
+        if (auth_select_all_) {
+            float full_w = measure_auth_text_x(auth_client_id_.size());
+            float sx0 = auth_text_origin_x_ - auth_text_scroll_x_;
+            brush_->SetColor(argb_to_d2d(with_alpha(pal_.accent, 0x66)));
+            dc->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(sx0 - 1.0f, auth_input_rect_.y + 6.0f, sx0 + full_w + 1.0f, auth_input_rect_.y + field_h - 6.0f),
+                3, 3), brush_.Get());
+        }
+        draw_text(dc, auth_client_id_,
+                  D2D1::RectF(auth_text_origin_x_ - auth_text_scroll_x_, auth_input_rect_.y,
+                              auth_text_origin_x_ - auth_text_scroll_x_ + 2000.0f, auth_input_rect_.y + field_h),
+                  12.0f, false, true, pal_.text_primary);
+    }
+
+    if (auth_input_focused_) {
+        double elapsed = monotonic_sec() - auth_caret_blink_t0_;
+        bool caret_on = (static_cast<int>(elapsed * 2.0) % 2) == 0;
+        if (caret_on) {
+            float cx = auth_text_origin_x_ + caret_rel_x - auth_text_scroll_x_;
+            brush_->SetColor(argb_to_d2d(pal_.accent));
+            dc->DrawLine(D2D1::Point2F(cx, auth_input_rect_.y + 7.0f),
+                         D2D1::Point2F(cx, auth_input_rect_.y + field_h - 7.0f), brush_.Get(), 1.6f);
+        }
+    }
+    dc->PopAxisAlignedClip();
+
+    // 1-click Paste button next to Client ID box
+    HitRect paste_btn{ auth_input_rect_.x + auth_input_rect_.w + 6.0f, y, paste_w, field_h };
+    bool phov = paste_btn.contains(hover_x_, hover_y_);
+    brush_->SetColor(argb_to_d2d(phov ? pal_.bg_hover : pal_.bg_elevated));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(paste_btn.x, paste_btn.y, paste_btn.x + paste_btn.w, paste_btn.y + paste_btn.h), 8, 8), brush_.Get());
+    brush_->SetColor(argb_to_d2d(phov ? pal_.border_strong : pal_.border));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(paste_btn.x + 0.5f, paste_btn.y + 0.5f, paste_btn.x + paste_btn.w - 0.5f, paste_btn.y + paste_btn.h - 0.5f), 8, 8), brush_.Get(), 1.0f);
+    draw_text(dc, "Вставить", D2D1::RectF(paste_btn.x, paste_btn.y, paste_btn.x + paste_btn.w, paste_btn.y + paste_btn.h),
+              11.0f, true, false, pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    actions_.push_back({ paste_btn, [this] {
+        auth_select_all_ = !auth_client_id_.empty();
+        auth_paste_clipboard();
+    }});
+    y += field_h + 12.0f;
+
+    // Redirect URI row + Copy button
+    draw_text(dc, "Redirect URI (добавьте в OAuth2 → Redirects)", D2D1::RectF(14, y, w - 14, y + 16.0f),
+              10.5f, true, false, pal_.text_secondary);
+    y += 19.0f;
+
+    const float copy_w = 104.0f;
+    const float uri_h = 28.0f;
+    D2D1_RECT_F uri_rc = D2D1::RectF(14.0f, y, w - 14.0f - copy_w - 6.0f, y + uri_h);
+    brush_->SetColor(argb_to_d2d(with_alpha(pal_.bg_elevated, 0xCC)));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(uri_rc, 7, 7), brush_.Get());
+    brush_->SetColor(argb_to_d2d(pal_.border));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(uri_rc, 7, 7), brush_.Get(), 1.0f);
+    draw_text(dc, OAuthPkceClient::kRedirectUri,
+              D2D1::RectF(uri_rc.left + 8.0f, uri_rc.top, uri_rc.right - 6.0f, uri_rc.bottom),
+              10.5f, false, true, pal_.text_secondary);
+
+    bool copied_now = (auth_copied_until_sec_ > monotonic_sec());
+    HitRect copy_btn{ uri_rc.right + 6.0f, y, copy_w, uri_h };
+    bool cpy_hov = copy_btn.contains(hover_x_, hover_y_);
+    brush_->SetColor(argb_to_d2d(copied_now ? pal_.green_soft : (cpy_hov ? pal_.bg_hover : pal_.bg_elevated)));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(copy_btn.x, copy_btn.y, copy_btn.x + copy_btn.w, copy_btn.y + copy_btn.h), 7, 7), brush_.Get());
+    brush_->SetColor(argb_to_d2d(copied_now ? pal_.green : (cpy_hov ? pal_.border_strong : pal_.border)));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(copy_btn.x + 0.5f, copy_btn.y + 0.5f, copy_btn.x + copy_btn.w - 0.5f, copy_btn.y + copy_btn.h - 0.5f), 7, 7), brush_.Get(), 1.0f);
+    draw_text(dc, copied_now ? "Скопировано ✓" : "Копировать",
+              D2D1::RectF(copy_btn.x, copy_btn.y, copy_btn.x + copy_btn.w, copy_btn.y + copy_btn.h),
+              10.5f, true, false, copied_now ? pal_.green : pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    actions_.push_back({ copy_btn, [this] {
+        auth_copy_clipboard(OAuthPkceClient::kRedirectUri);
+        auth_copied_until_sec_ = monotonic_sec() + 2.0;
+        set_timer_interval(250);
+        render();
+    }});
+    y += uri_h + 12.0f;
+
+    // Checkbox: Request RPC voice scopes
+    HitRect chk_row{ 14.0f, y, w - 28.0f, 24.0f };
+    bool chk_hov = chk_row.contains(hover_x_, hover_y_);
+    if (chk_hov) {
+        brush_->SetColor(argb_to_d2d(with_alpha(pal_.bg_hover, 0x90)));
+        dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(chk_row.x - 4.0f, chk_row.y, chk_row.x + chk_row.w + 4.0f, chk_row.y + chk_row.h), 6, 6), brush_.Get());
+    }
+    D2D1_RECT_F box = D2D1::RectF(chk_row.x, chk_row.y + 4.0f, chk_row.x + 16.0f, chk_row.y + 20.0f);
+    brush_->SetColor(argb_to_d2d(auth_rpc_scopes_ ? pal_.accent : pal_.bg_elevated));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(box, 4, 4), brush_.Get());
+    brush_->SetColor(argb_to_d2d(auth_rpc_scopes_ ? pal_.accent : pal_.border_strong));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(box, 4, 4), brush_.Get(), 1.1f);
+    if (auth_rpc_scopes_) {
+        brush_->SetColor(argb_to_d2d(0xFFFFFFFF));
+        dc->DrawLine(D2D1::Point2F(box.left + 3.5f, box.top + 8.3f), D2D1::Point2F(box.left + 6.8f, box.top + 11.6f), brush_.Get(), 1.8f);
+        dc->DrawLine(D2D1::Point2F(box.left + 6.8f, box.top + 11.6f), D2D1::Point2F(box.left + 12.6f, box.top + 4.8f), brush_.Get(), 1.8f);
+    }
+    draw_text(dc, "Запросить права управления голосом (RPC)",
+              D2D1::RectF(chk_row.x + 24.0f, chk_row.y, chk_row.x + chk_row.w, chk_row.y + chk_row.h),
+              11.0f, false, false, pal_.text_primary);
+    actions_.push_back({ chk_row, [this] {
+        auth_rpc_scopes_ = !auth_rpc_scopes_;
+        render();
+    }});
+    y += 28.0f;
+
+    // Inline validation error (if any)
+    if (!auth_validation_err_.empty()) {
+        draw_text(dc, auth_validation_err_, D2D1::RectF(14, y, w - 14, y + 18.0f),
+                  10.5f, true, false, pal_.red);
+    }
+
+    // Bottom buttons: Developer Portal | Войти через Discord
+    float by = h - 44.0f;
+    HitRect portal_btn{ 14.0f, by, 146.0f, 32.0f };
+    bool bh1 = portal_btn.contains(hover_x_, hover_y_);
+    brush_->SetColor(argb_to_d2d(bh1 ? pal_.bg_hover : pal_.bg_elevated));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(portal_btn.x, portal_btn.y, portal_btn.x + portal_btn.w, portal_btn.y + portal_btn.h), 8, 8), brush_.Get());
+    brush_->SetColor(argb_to_d2d(bh1 ? pal_.border_strong : pal_.border));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(portal_btn.x + 0.5f, portal_btn.y + 0.5f, portal_btn.x + portal_btn.w - 0.5f, portal_btn.y + portal_btn.h - 0.5f), 8, 8), brush_.Get(), 1.0f);
+    draw_text(dc, "Developer Portal ↗", D2D1::RectF(portal_btn.x, portal_btn.y, portal_btn.x + portal_btn.w, portal_btn.y + portal_btn.h),
+              11.0f, false, false, pal_.text_primary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    actions_.push_back({ portal_btn, [] {
+        ShellExecuteW(nullptr, L"open", L"https://discord.com/developers/applications", nullptr, nullptr, SW_SHOWNORMAL);
+    }});
+
+    HitRect login_btn{ portal_btn.x + portal_btn.w + 8.0f, by, w - 14.0f - (portal_btn.x + portal_btn.w + 8.0f), 32.0f };
+    bool bh2 = login_btn.contains(hover_x_, hover_y_);
+    brush_->SetColor(argb_to_d2d(bh2 ? pal_.accent : with_alpha(pal_.accent, 0xDD)));
+    dc->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(login_btn.x, login_btn.y, login_btn.x + login_btn.w, login_btn.y + login_btn.h), 8, 8), brush_.Get());
+    draw_text(dc, "Войти через Discord", D2D1::RectF(login_btn.x, login_btn.y, login_btn.x + login_btn.w, login_btn.y + login_btn.h),
+              11.5f, true, false, 0xFFFFFFFF, DWRITE_TEXT_ALIGNMENT_CENTER);
+    actions_.push_back({ login_btn, [this] {
+        submit_auth_login();
     }});
 }
 
@@ -1705,7 +2360,7 @@ LRESULT BubbleWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     float s = std::max(0.75f, anchor_.dpi_scale);
     switch (msg) {
         case WM_MOUSEACTIVATE:
-            return MA_NOACTIVATE;
+            return (kind_ == BubbleKind::Auth) ? MA_ACTIVATE : MA_NOACTIVATE;
 
         case WM_WINDOWPOSCHANGING: {
             if (visible_ && !closing_) {
@@ -1777,12 +2432,8 @@ LRESULT BubbleWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 HoverHit cur = hit_test_hover(hover_x_, hover_y_);
                 if (cur != last_hover_) {
                     render();
-                    bool hand = (last_hover_.slider_idx >= 0) ||
-                                (last_hover_.action_idx >= 0 &&
-                                 last_hover_.action_idx < static_cast<int>(actions_.size()) &&
-                                 actions_[static_cast<size_t>(last_hover_.action_idx)].hand_cursor);
-                    SetCursor(hand ? cursor_hand_ : cursor_arrow_);
                 }
+                update_cursor_for_hover();
             }
             return 0;
         }
@@ -1806,9 +2457,36 @@ LRESULT BubbleWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_LBUTTONDBLCLK: {
+            float mx = static_cast<float>(GET_X_LPARAM(lp)) / s;
+            float my = static_cast<float>(GET_Y_LPARAM(lp)) / s;
+            if (kind_ == BubbleKind::Auth && auth_input_rect_.contains(mx, my)) {
+                SetFocus(hwnd);
+                auth_input_focused_ = true;
+                auth_select_all_ = !auth_client_id_.empty();
+                auth_caret_ = auth_client_id_.size();
+                auth_caret_blink_t0_ = monotonic_sec();
+                set_timer_interval(500);
+                render();
+                return 0;
+            }
+            return 0;
+        }
+
         case WM_LBUTTONDOWN: {
             float mx = static_cast<float>(GET_X_LPARAM(lp)) / s;
             float my = static_cast<float>(GET_Y_LPARAM(lp)) / s;
+
+            if (kind_ == BubbleKind::Auth && auth_input_rect_.contains(mx, my)) {
+                SetFocus(hwnd);
+                auth_input_focused_ = true;
+                auth_select_all_ = false;
+                auth_caret_ = hit_test_auth_caret(mx - auth_text_origin_x_ + auth_text_scroll_x_);
+                auth_caret_blink_t0_ = monotonic_sec();
+                set_timer_interval(500);
+                render();
+                return 0;
+            }
 
             // Check sliders first
             for (const auto& sl : sliders_) {
@@ -1830,6 +2508,11 @@ LRESULT BubbleWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (fn) fn();
                     return 0;
                 }
+            }
+            if (kind_ == BubbleKind::Auth && auth_input_focused_) {
+                auth_input_focused_ = false;
+                auth_select_all_ = false;
+                render();
             }
             return 0;
         }
@@ -1859,19 +2542,24 @@ LRESULT BubbleWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_SETCURSOR: {
             if (LOWORD(lp) == HTCLIENT) {
-                bool hand = (last_hover_.slider_idx >= 0) ||
-                            (last_hover_.action_idx >= 0 &&
-                             last_hover_.action_idx < static_cast<int>(actions_.size()) &&
-                             actions_[static_cast<size_t>(last_hover_.action_idx)].hand_cursor);
-                SetCursor(hand ? cursor_hand_ : cursor_arrow_);
+                update_cursor_for_hover();
                 return TRUE;
             }
             break;
         }
 
         case WM_KEYDOWN:
+            if (kind_ == BubbleKind::Auth && handle_auth_keydown(wp)) {
+                return 0;
+            }
             if (wp == VK_ESCAPE) {
                 hide(false);
+                return 0;
+            }
+            break;
+
+        case WM_CHAR:
+            if (kind_ == BubbleKind::Auth && handle_auth_char(static_cast<wchar_t>(wp))) {
                 return 0;
             }
             break;

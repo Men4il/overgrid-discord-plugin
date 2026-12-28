@@ -27,13 +27,15 @@ enum class BubbleKind : uint8_t {
     Channels = 2,
     ScreenShare = 3,
     Volume = 4,
-    Ping = 5
+    Ping = 5,
+    Auth = 6
 };
 
 struct BubbleAnchor {
     RECT tile_screen_px{}; // Anchor tile rectangle in physical screen pixels
     float dpi_scale = 1.0f;
     std::string tile_id;
+    bool center_on_screen = false;
 };
 
 class BubbleWindow {
@@ -45,6 +47,8 @@ public:
     void shutdown();
 
     void toggle(BubbleKind kind, const BubbleAnchor& anchor, const UiPalette& palette);
+    void open_auth(const BubbleAnchor& anchor, const UiPalette& palette);
+    void open_auth_centered();
     void hide(bool immediate = false);
 
     bool is_open() const { return visible_ && kind_ != BubbleKind::None; }
@@ -130,6 +134,18 @@ private:
     void render_screenshare(ID2D1DeviceContext* dc, const DiscordSnapshot& snap, float w, float h);
     void render_volume(ID2D1DeviceContext* dc, const DiscordSnapshot& snap, float w, float h);
     void render_ping(ID2D1DeviceContext* dc, const DiscordSnapshot& snap, float w, float h);
+    void render_auth(ID2D1DeviceContext* dc, const DiscordSnapshot& snap, float w, float h);
+
+    void set_activatable(bool activatable);
+    void init_auth_form();
+    void submit_auth_login();
+    void auth_paste_clipboard();
+    void auth_copy_clipboard(const std::string& utf8) const;
+    bool handle_auth_keydown(WPARAM vk);
+    bool handle_auth_char(wchar_t ch);
+    float measure_auth_text_x(size_t char_index) const;
+    size_t hit_test_auth_caret(float rel_x) const;
+    void update_cursor_for_hover();
 
     void draw_text(ID2D1DeviceContext* dc, const std::string& utf8, const D2D1_RECT_F& rc,
                    float size, bool bold, bool mono, uint32_t argb,
@@ -154,6 +170,7 @@ private:
     bool in_zorder_fix_ = false;
     HCURSOR cursor_arrow_ = nullptr;
     HCURSOR cursor_hand_ = nullptr;
+    HCURSOR cursor_ibeam_ = nullptr;
 
     BubbleKind kind_ = BubbleKind::None;
     BubbleAnchor anchor_{};
@@ -188,6 +205,20 @@ private:
     uint64_t merged_snap_rev_ = 0;
     uint64_t merged_capture_gen_ = 0;
     bool merged_for_apps_ = false;
+
+    // In-overlay Auth (OAuth2 PKCE) form state
+    std::string auth_client_id_;
+    size_t auth_caret_ = 0;
+    bool auth_input_focused_ = false;
+    bool auth_select_all_ = false;
+    bool auth_rpc_scopes_ = true;
+    double auth_copied_until_sec_ = 0.0;
+    double auth_caret_blink_t0_ = 0.0;
+    std::string auth_validation_err_;
+    HitRect auth_input_rect_{};
+    float auth_text_origin_x_ = 0.0f;
+    float auth_text_scroll_x_ = 0.0f;
+    bool has_palette_ = false;
 
     // Interactive hitboxes rebuilt each render
     std::vector<ActionHit> actions_;

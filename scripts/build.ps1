@@ -40,7 +40,8 @@ New-Item -ItemType Directory -Force $stageDir | Out-Null
 Copy-Item $dllPath $stageDir -Force
 Copy-Item $manifestPath $stageDir -Force
 
-$pkgPath = Join-Path $distDir "overgrid-discord-1.0.0.goplugin"
+$pkgVersion = (Get-Content $manifestPath -Raw | ConvertFrom-Json).version
+$pkgPath = Join-Path $distDir "overgrid-discord-$pkgVersion.goplugin"
 if (Test-Path $pkgPath) { Remove-Item -Force $pkgPath }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem

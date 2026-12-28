@@ -83,7 +83,7 @@ private:
     HitZone hit_test(const Layout& l, float x, float y) const;
     BubbleAnchor make_anchor(const char* tile_id, float local_x, float local_y, float width, float height) const;
     void handle_left_click(const char* tile_id, float x, float y, float w, float h);
-    void show_tile_context_menu(const char* tile_id, float x, float y);
+    void show_tile_context_menu(const char* tile_id, float x, float y, float w, float h);
 
     static void on_context_menu_select(int item_id, void* user_data);
 
@@ -92,6 +92,7 @@ private:
     BubbleWindow& bubble_;
     PaletteCache palette_cache_{};
     UiPalette last_palette_{};
+    BubbleAnchor last_ctx_anchor_{};
     mutable std::mutex tiles_mu_;
     std::unordered_map<std::string, TileUiState, StringHash, std::equal_to<>> tiles_;
 };
